@@ -1,0 +1,72 @@
+; XMTL-XPyFi 6 - Wi-Fi 6 for Windows XP - phase 7b test build (AX210)
+; Windows XP x86 only. Unsigned test build.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Net
+ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %XMTLXY%
+DriverVer   = 12/07/2026,0.7.3.0
+
+[Manufacturer]
+%XMTLXY% = XMTLXY, NTx86
+
+[XMTLXY.NTx86]
+; Intel Wi-Fi 6E AX210 class cards
+%XMTLAX.AX210% = XMTLAX.ndi, PCI\VEN_8086&DEV_2725
+
+[XMTLAX.ndi]
+Characteristics = 0x84          ; NCF_PHYSICAL | NCF_HAS_UI
+BusType         = 5             ; PCI
+AddReg          = XMTLAX.reg
+CopyFiles       = XMTLAX.CopyFiles
+
+[XMTLAX.ndi.Services]
+AddService = xmtlax, 2, XMTLAX.Service, XMTLAX.EventLog
+
+[XMTLAX.reg]
+HKR, Ndi,            Service,    0, "xmtlax"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "ethernet"
+
+[XMTLAX.Service]
+DisplayName    = %XMTLAX.Service%
+ServiceType    = 1              ; SERVICE_KERNEL_DRIVER
+StartType      = 3              ; SERVICE_DEMAND_START
+ErrorControl   = 1              ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\xmtlax.sys
+LoadOrderGroup = NDIS
+AddReg         = XMTLAX.Params
+
+[XMTLAX.Params]
+; clear the crash guard on (re)install
+HKR, Parameters, BringUpPending, 0x00010001, 0
+
+[XMTLAX.EventLog]
+AddReg = XMTLAX.EventLog.reg
+
+[XMTLAX.EventLog.reg]
+HKR, , EventMessageFile, 0x00020000, "%%SystemRoot%%\System32\netevent.dll"
+HKR, , TypesSupported,   0x00010001, 7
+
+[XMTLAX.CopyFiles]
+xmtlax.sys,,,2
+iwlwifi-ty-a0-gf-a0-86.ucode,,,2
+iwlwifi-ty-a0-gf-a0.pnvm,,,2
+
+[DestinationDirs]
+XMTLAX.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+xmtlax.sys = 1
+iwlwifi-ty-a0-gf-a0-86.ucode = 1
+iwlwifi-ty-a0-gf-a0.pnvm = 1
+
+[Strings]
+XMTLXY          = "XMTLXY"
+XMTLAX.AX210    = "XMTL-XPyFi 6 (Intel Wi-Fi 6E AX210)"
+XMTLAX.Service  = "XMTL-XPyFi 6 Driver"
+DiskName        = "XMTL-XPyFi 6"
