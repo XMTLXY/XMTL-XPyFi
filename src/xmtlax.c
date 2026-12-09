@@ -28,18 +28,18 @@
 #include "iwl_ax210.h"
 
 #define XMTL_PROBE_MAGIC  0x584D544C   /* "XMTL" */
-#define XMTL_PHASE        7
+#define XMTL_PHASE        8
 #define XMTL_FW_NAME      L"iwlwifi-ty-a0-gf-a0-86.ucode"
 #define XMTL_PNVM_NAME    L"iwlwifi-ty-a0-gf-a0.pnvm"
 #define XMTL_PARAMS_PATH  L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\xmtlax\\Parameters"
 
 #define XMTL_MAP_LEN      0x4000       /* whole AX210 BAR0 */
 #define XMTL_RXQ_SIZE     512          /* ring entries (power of 2) */
-#define XMTL_RX_BUFS      64           /* RBs actually posted after ALIVE */
+#define XMTL_RX_BUFS      128          /* RBs actually posted after ALIVE */
 #define XMTL_RB_SIZE      4096
 #define XMTL_CMDQ_SIZE    128          /* max(IWL_CMD_QUEUE_SIZE, min_txq_size) */
 #define XMTL_MAX_SECS     160
-#define XMTL_MAX_DMA      256
+#define XMTL_MAX_DMA      512
 #define XMTL_CMD_SLOTS    8            /* command buffers, reused round-robin */
 #define XMTL_CMD_BUF      4096
 #define XMTL_RXLOG_MAX    48
@@ -50,9 +50,14 @@
 #define XMTL_RESCAN_MS    60000
 #define XMTL_MGMTQ_SIZE   128          /* max(IWL_MGMT_QUEUE_SIZE, min_txq_size) */
 #define XMTL_BC_ENTRIES   1024         /* TFD_QUEUE_BC_SIZE_GEN3_AX210 */
-#define XMTL_TX_SLOTS     16
+#define XMTL_TX_SLOTS     64
 #define XMTL_TX_SLOT_SIZE 2048
 #define XMTL_MTU          1500
+#define XMTL_BA_SESSIONS  2
+#define XMTL_DATAQ_SIZE   256
+#define XMTL_DATA_SLOTS   64
+#define XMTL_BA_WIN       64
+#define XMTL_INT_MASK     (CSR_INT_BIT_FH_RX | CSR_INT_BIT_SW_RX | CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)
 #define XMTL_RXETH_SLOTS  32
 #define XMTL_RXETH_SIZE   1536
 
@@ -122,6 +127,14 @@ typedef struct _XMTL_PROBE {
     ULONG P7EapolRx, P7EapolTx, P7DataRx, P7DataTx, P7RxDrop, P7TxDrop, P7RxDecryptFail;
     ULONG P7Disconnects, P7DiscReason, P7HsTimeouts, P7NoMatch, P7Connects;
     ULONG P7SsidSets, P7SsidRepeats, P7KeysIgnored;
+    ULONG P8Ht, P8ApHtCap, P8ApMcs, P8HtProt, P8PostAssoc, P8TlcRate, P8TlcNotifs;
+    ULONG P8MissedBcnNotifs, P8MissedBcnMax, P8AddbaDeclined, P8LinkSpeed;
+    ULONG P8DiscLog[8];                 /* 4 x { code, seconds connected } */
+    ULONG P8IntState, P8Isr, P8IntDpc, P8IntVector, P8IntLevel;
+    ULONG P8AddbaReqs, P8BaAccepted, P8BaActive, P8BaStored, P8BaDropped, P8BaFlushes, P8FrameRel, P8BaErr;
+    ULONG P8TxRate, P8TxMgmtRate, P8TxRetries, P8TxFailed, P8DataQ, P8DataQid, P8TxBlocked, P8DataTxQ;
+    ULONG P8Power, P8ScanAborts, P8VisibleAtConnect;
+    UCHAR P8WantSsid[33];
     UCHAR P7EapolTxFrame[128];
     UCHAR P7Bssid[6];
     UCHAR P7Ssid[33];
@@ -141,7 +154,8 @@ typedef struct _XMTL_NET {
     USHORT BeaconInt;
     UCHAR  Rates[16];
     UCHAR  NRates;
-    UCHAR  Stale;    /* scans since last seen */
+    UCHAR  Stale;    /* completed scans since last seen */
+    ULONG  SeenMs;   /* when last heard */
     USHORT IeLen;    /* fixed 12 bytes + IEs, as in WLAN_BSSID_EX.IEs */
     UCHAR  Ies[XMTL_IE_MAX];
 } XMTL_NET;
@@ -225,9 +239,42 @@ typedef struct _XMTL_CTX {
     ULONG                   RxEthLen[XMTL_RXETH_SLOTS];
     ULONG                   RxEthHead, RxEthTail;
     BOOLEAN                 RxPoolsOk;
+    /* phase 8a: HT / WMM state of the current connection */
+    BOOLEAN                 HtOn, WmmOn, HtMimo, HtSmpsDyn, CtsProt;
+    USHORT                  ApHtCap;
+    UCHAR                   ApMcs[2], HtProtMode;
+    UCHAR                   WmmAc[4][4];        /* raw WMM AC records, WMM ACI order */
+    USHORT                  LegacyBits;
+    /* phase 8b: RX block-ack sessions + interrupts */
+    struct {
+        BOOLEAN Active, Valid;
+        UCHAR   Tid, Baid;
+        USHORT  Head, Size, Stored;
+        ULONG   StoreMs;
+        USHORT  Len[XMTL_BA_WIN];
+    } Ba[XMTL_BA_SESSIONS];
+    struct { UCHAR Token, Tid; USHORT Params, Timeout, Ssn; BOOLEAN Del; } BaReq[4];
+    ULONG                   BaReqCount;
+    NDIS_MINIPORT_INTERRUPT Intr;
+    BOOLEAN                 IntRegistered, IntEnabled, IndBusy;
+    /* phase 8c: QoS data TX queue (TID 0), rate-controlled */
+    IWL_TFH_TFD            *DataTfd;
+    USHORT                 *DataBc;
+    PUCHAR                  DataBlk;
+    NDIS_PHYSICAL_ADDRESS   DataTfdPa, DataBcPa, DataBlkPa;
+    ULONG                   DataQid, DataWp, DataOut;
+    USHORT                  DataSeq;
+    BOOLEAN                 DataQReady, TxBlocked, QosTxAllowed;
+    ULONG                   IntVector, IntLevel, IntMode, IntShared;
 } XMTL_CTX;
 
+static UCHAR g_Reorder[XMTL_BA_SESSIONS][XMTL_BA_WIN][XMTL_RXETH_SIZE];
+static UCHAR g_EthTmp[XMTL_RXETH_SIZE];
+
 static UCHAR g_RxEth[XMTL_RXETH_SLOTS][XMTL_RXETH_SIZE];
+static VOID XmtlTxMgmtLocked(XMTL_CTX *c, const UCHAR *hdr24, const UCHAR *body, ULONG blen, USHORT txFlags);
+static VOID XmtlLogDisc(XMTL_CTX *c, ULONG reason);
+static VOID XmtlBaReleaseBaid(XMTL_CTX *c, UCHAR baid, USHORT nssn);
 
 static NDIS_HANDLE g_WrapperHandle = NULL;
 static XMTL_CTX    g_Ctx;    /* big; keep off the kernel stack */
@@ -532,6 +579,52 @@ static VOID XmtlSaveProbe(const XMTL_PROBE *p)
         XmtlWriteUlong(L"P7SsidSets",      p->P7SsidSets);
         XmtlWriteUlong(L"P7SsidRepeats",   p->P7SsidRepeats);
         XmtlWriteUlong(L"P7KeysIgnored",   p->P7KeysIgnored);
+        XmtlWriteUlong(L"P8Ht",            p->P8Ht);
+        XmtlWriteUlong(L"P8ApHtCap",       p->P8ApHtCap);
+        XmtlWriteUlong(L"P8ApMcs",         p->P8ApMcs);
+        XmtlWriteUlong(L"P8HtProt",        p->P8HtProt);
+        XmtlWriteUlong(L"P8PostAssoc",     p->P8PostAssoc);
+        XmtlWriteUlong(L"P8TlcRate",       p->P8TlcRate);
+        XmtlWriteUlong(L"P8TlcNotifs",     p->P8TlcNotifs);
+        XmtlWriteUlong(L"P8MissedBcnNotifs", p->P8MissedBcnNotifs);
+        XmtlWriteUlong(L"P8MissedBcnMax",  p->P8MissedBcnMax);
+        XmtlWriteUlong(L"P8AddbaDeclined", p->P8AddbaDeclined);
+        XmtlWriteUlong(L"P8LinkSpeed",     p->P8LinkSpeed);
+        XmtlWriteUlong(L"P8IntState",      p->P8IntState);
+        XmtlWriteUlong(L"P8Isr",           p->P8Isr);
+        XmtlWriteUlong(L"P8IntDpc",        p->P8IntDpc);
+        XmtlWriteUlong(L"P8IntVector",     p->P8IntVector);
+        XmtlWriteUlong(L"P8IntLevel",      p->P8IntLevel);
+        XmtlWriteUlong(L"P8AddbaReqs",     p->P8AddbaReqs);
+        XmtlWriteUlong(L"P8BaAccepted",    p->P8BaAccepted);
+        XmtlWriteUlong(L"P8BaActive",      p->P8BaActive);
+        XmtlWriteUlong(L"P8BaStored",      p->P8BaStored);
+        XmtlWriteUlong(L"P8BaDropped",     p->P8BaDropped);
+        XmtlWriteUlong(L"P8BaFlushes",     p->P8BaFlushes);
+        XmtlWriteUlong(L"P8FrameRel",      p->P8FrameRel);
+        XmtlWriteUlong(L"P8BaErr",         p->P8BaErr);
+        XmtlWriteUlong(L"P8TxRate",        p->P8TxRate);
+        XmtlWriteUlong(L"P8TxMgmtRate",    p->P8TxMgmtRate);
+        XmtlWriteUlong(L"P8TxRetries",     p->P8TxRetries);
+        XmtlWriteUlong(L"P8TxFailed",      p->P8TxFailed);
+        XmtlWriteUlong(L"P8DataQ",         p->P8DataQ);
+        XmtlWriteUlong(L"P8DataQid",       p->P8DataQid);
+        XmtlWriteUlong(L"P8TxBlocked",     p->P8TxBlocked);
+        XmtlWriteUlong(L"P8DataTxQ",       p->P8DataTxQ);
+        XmtlWriteUlong(L"P8Power",         p->P8Power);
+        XmtlWriteUlong(L"P8ScanAborts",    p->P8ScanAborts);
+        XmtlWriteUlong(L"P8VisibleAtConnect", p->P8VisibleAtConnect);
+        {
+            WCHAR ws[33];
+            ULONG k;
+            for (k = 0; k < 32 && p->P8WantSsid[k]; k++)
+                ws[k] = (p->P8WantSsid[k] >= 0x20 && p->P8WantSsid[k] < 0x7F) ? (WCHAR)p->P8WantSsid[k] : L'?';
+            ws[k] = 0;
+            RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"xmtlax\\Parameters",
+                                  L"P8WantSsid", REG_SZ, ws, (k + 1) * sizeof(WCHAR));
+        }
+        RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"xmtlax\\Parameters",
+                              L"P8DiscLog", REG_BINARY, (PVOID)p->P8DiscLog, sizeof(p->P8DiscLog));
         RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"xmtlax\\Parameters",
                               L"P7EapolTxFrame", REG_BINARY, (PVOID)p->P7EapolTxFrame, sizeof(p->P7EapolTxFrame));
         RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"xmtlax\\Parameters",
@@ -897,10 +990,21 @@ static BOOLEAN XmtlRxProcess(XMTL_CTX *c, ULONG group, ULONG cmd, ULONG seq)
 
                 if (GRP_EQ(h->group_id, LEGACY_GROUP) && h->cmd == TX_CMD &&
                     len >= sizeof(*h) + IWL_TX_RESP_STATUS_OFFSET + 2) {
-                    c->LastTxStatus = *(USHORT *)((PUCHAR)(h + 1) + IWL_TX_RESP_STATUS_OFFSET);
-                    c->TxRespRx = TRUE;
+                    PUCHAR tr = (PUCHAR)(h + 1);
+                    USHORT st = *(USHORT *)(tr + IWL_TX_RESP_STATUS_OFFSET);
+                    ULONG qid = *(USHORT *)(tr + 36);              /* tx_queue (Linux, new TX API) */
                     p->P7TxResps++;
-                    if (c->TxOut) c->TxOut--;
+                    p->P8TxRetries += tr[3];                       /* failure_frame */
+                    if ((st & TX_STATUS_MSK) != TX_STATUS_SUCCESS) p->P8TxFailed++;
+                    if (c->DataQReady && qid == c->DataQid) {
+                        p->P8TxRate = *(ULONG *)(tr + 4);          /* initial_rate */
+                        if (c->DataOut) c->DataOut--;
+                    } else {
+                        p->P8TxMgmtRate = *(ULONG *)(tr + 4);
+                        c->LastTxStatus = st;
+                        c->TxRespRx = TRUE;
+                        if (c->TxOut) c->TxOut--;
+                    }
                 } else if (h->group_id == MAC_CONF_GROUP && h->cmd == SESSION_PROTECTION_NOTIF &&
                            len >= sizeof(*h) + 8) {
                     /* { mac_link_id, status, start, conf_id } */
@@ -909,6 +1013,25 @@ static BOOLEAN XmtlRxProcess(XMTL_CTX *c, ULONG group, ULONG cmd, ULONG seq)
                     p->P7SessionStatus = stt | (start << 8);
                     c->SessionUp     = TRUE;
                     c->SessionActive = (stt == 1 && start == 1);
+                }
+
+                if (h->group_id == DATA_PATH_GROUP && h->cmd == TLC_MNG_UPDATE_NOTIF &&
+                    len >= sizeof(*h) + 12) {
+                    p->P8TlcNotifs++;
+                    p->P8TlcRate = *(ULONG *)((PUCHAR)(h + 1) + 8);
+                } else if (GRP_EQ(h->group_id, LEGACY_GROUP) && h->cmd == FRAME_RELEASE &&
+                           len >= sizeof(*h) + 4) {
+                    PUCHAR fr = (PUCHAR)(h + 1);
+                    XmtlBaReleaseBaid(c, fr[0], (USHORT)((fr[2] | (fr[3] << 8)) & 0x0FFF));
+                } else if (GRP_EQ(h->group_id, LEGACY_GROUP) && h->cmd == BAR_FRAME_RELEASE &&
+                           len >= sizeof(*h) + 8) {
+                    ULONG bi = *(ULONG *)((PUCHAR)(h + 1) + 4);
+                    XmtlBaReleaseBaid(c, (UCHAR)((bi >> 24) & 0x3F), (USHORT)(bi & 0x0FFF));
+                } else if (GRP_EQ(h->group_id, LEGACY_GROUP) && h->cmd == MISSED_BEACONS_NOTIFICATION &&
+                           len >= sizeof(*h) + 12) {
+                    ULONG consec = *(ULONG *)((PUCHAR)(h + 1) + 8);
+                    p->P8MissedBcnNotifs++;
+                    if (consec > p->P8MissedBcnMax) p->P8MissedBcnMax = consec;
                 }
 
                 if ((c->Scanning || c->Running) && GRP_EQ(h->group_id, LEGACY_GROUP)) {
@@ -1255,6 +1378,12 @@ static VOID XmtlHandleScanNotif(XMTL_CTX *c, IWL_RX_PACKET_HDR *h, ULONG len)
         p->P5ScanStatus = 0x100 | sc->status;     /* 0x100 = "got it" marker */
         p->P5LastIter   = sc->last_iter;
         if (c->Running && c->Scanning) {
+            ULONG i;
+            if (sc->status == 1) {                   /* completed (not aborted): age the unseen ones */
+                for (i = 0; i < p->P5Nets; i++)
+                    if ((LONG)(c->Net[i].SeenMs - c->ScanStart) < 0 && c->Net[i].Stale < 255)
+                        c->Net[i].Stale++;
+            }
             c->Scanning    = FALSE;
             c->LastScanEnd = XmtlNowMs();
             p->P6ScansDone++;
@@ -1265,12 +1394,116 @@ static VOID XmtlHandleScanNotif(XMTL_CTX *c, IWL_RX_PACKET_HDR *h, ULONG len)
 }
 
 /* Parse one beacon / probe response out of an RX MPDU packet. */
+/* Copy one Ethernet frame into the indicate ring. Under c->Lock. */
+static VOID XmtlRxEnqueue(XMTL_CTX *c, const UCHAR *buf, ULONG len)
+{
+    ULONG k;
+    if (c->RxEthHead - c->RxEthTail >= XMTL_RXETH_SLOTS) { c->P->P7RxDrop++; return; }
+    k = c->RxEthHead & (XMTL_RXETH_SLOTS - 1);
+    NdisMoveMemory(g_RxEth[k], buf, len);
+    c->RxEthLen[k] = len;
+    c->RxEthHead++;
+}
+
+#define XMTL_SN_LESS(a, b) ((((a) - (b)) & 0x0FFF) > 0x800)
+#define XMTL_SN_INC(a)     (((a) + 1) & 0x0FFF)
+
+/* Linux iwl_mvm_release_frames: hand over everything before nssn, in order. */
+static VOID XmtlBaRelease(XMTL_CTX *c, ULONG s, USHORT nssn)
+{
+    USHORT sn = c->Ba[s].Head;
+    ULONG guard = 0;
+    while (XMTL_SN_LESS(sn, nssn) && guard++ < 0x800) {
+        ULONG idx = sn % c->Ba[s].Size;
+        if (c->Ba[s].Len[idx]) {
+            XmtlRxEnqueue(c, g_Reorder[s][idx], c->Ba[s].Len[idx]);
+            c->Ba[s].Len[idx] = 0;
+            if (c->Ba[s].Stored) c->Ba[s].Stored--;
+        }
+        sn = XMTL_SN_INC(sn);
+    }
+    c->Ba[s].Head = nssn;
+    c->Ba[s].StoreMs = XmtlNowMs();
+}
+
+/* Hole never filled: release whatever is stored, in order (Linux reorder timer). */
+static VOID XmtlBaFlush(XMTL_CTX *c, ULONG s)
+{
+    USHORT sn = c->Ba[s].Head, last = c->Ba[s].Head;
+    ULONG i;
+    BOOLEAN any = FALSE;
+    for (i = 0; i < c->Ba[s].Size; i++) {
+        ULONG idx = sn % c->Ba[s].Size;
+        if (c->Ba[s].Len[idx]) {
+            XmtlRxEnqueue(c, g_Reorder[s][idx], c->Ba[s].Len[idx]);
+            c->Ba[s].Len[idx] = 0;
+            last = sn; any = TRUE;
+        }
+        sn = XMTL_SN_INC(sn);
+    }
+    if (any) c->Ba[s].Head = XMTL_SN_INC(last);
+    c->Ba[s].Stored = 0;
+    c->P->P8BaFlushes++;
+}
+
+/* Linux iwl_mvm_reorder, for one Ethernet frame. Under c->Lock. */
+static VOID XmtlRxReorder(XMTL_CTX *c, IWL_RX_MPDU_DESC *d, ULONG tid, const UCHAR *buf, ULONG len)
+{
+    ULONG reorder = d->reorder_data, s, idx;
+    UCHAR baid = (UCHAR)((reorder >> IWL_RX_REORDER_BAID_SHIFT) & 0x7F);
+    USHORT nssn = (USHORT)(reorder & IWL_RX_REORDER_NSSN_MASK);
+    USHORT sn   = (USHORT)((reorder >> IWL_RX_REORDER_SN_SHIFT) & 0x0FFF);
+
+    if (baid == IWL_RX_REORDER_BAID_INVALID) { XmtlRxEnqueue(c, buf, len); return; }
+    for (s = 0; s < XMTL_BA_SESSIONS; s++)
+        if (c->Ba[s].Active && c->Ba[s].Baid == baid && c->Ba[s].Tid == tid) break;
+    if (s == XMTL_BA_SESSIONS) { XmtlRxEnqueue(c, buf, len); return; }
+
+    if (!c->Ba[s].Valid) {
+        if (reorder & IWL_RX_REORDER_OLD_SN) { XmtlRxEnqueue(c, buf, len); return; }
+        c->Ba[s].Valid = TRUE;
+    }
+    if ((d->status & IWL_RX_MPDU_STATUS_DUPLICATE) || (reorder & IWL_RX_REORDER_OLD_SN)) {
+        c->P->P8BaDropped++;
+        return;
+    }
+    if (!c->Ba[s].Stored && XMTL_SN_LESS(sn, nssn)) {
+        c->Ba[s].Head = nssn;
+        XmtlRxEnqueue(c, buf, len);
+        return;
+    }
+    if (!c->Ba[s].Stored && sn == c->Ba[s].Head) {
+        c->Ba[s].Head = XMTL_SN_INC(c->Ba[s].Head);
+        XmtlRxEnqueue(c, buf, len);
+        return;
+    }
+    idx = sn % c->Ba[s].Size;
+    if (c->Ba[s].Len[idx]) { c->P->P8BaDropped++; return; }    /* duplicate */
+    NdisMoveMemory(g_Reorder[s][idx], buf, len);
+    c->Ba[s].Len[idx] = (USHORT)len;
+    if (!c->Ba[s].Stored) c->Ba[s].StoreMs = XmtlNowMs();
+    c->Ba[s].Stored++;
+    c->P->P8BaStored++;
+    XmtlBaRelease(c, s, nssn);
+}
+
+/* Firmware frame release (after BAR or its own timeout). */
+static VOID XmtlBaReleaseBaid(XMTL_CTX *c, UCHAR baid, USHORT nssn)
+{
+    ULONG s;
+    for (s = 0; s < XMTL_BA_SESSIONS; s++)
+        if (c->Ba[s].Active && c->Ba[s].Baid == baid) {
+            XmtlBaRelease(c, s, nssn);
+            c->P->P8FrameRel++;
+        }
+}
+
 /* 802.11 data (FromDS) -> 802.3 frame in the next free indicate slot.
  * Called under c->Lock. */
 static VOID XmtlRxData(XMTL_CTX *c, IWL_RX_MPDU_DESC *d, PUCHAR f, ULONG flen, ULONG fc)
 {
     XMTL_PROBE *p = c->P;
-    ULONG hl = 24, k, plen, type;
+    ULONG hl = 24, hl0, k, plen, type;
     PUCHAR pl, out;
     BOOLEAN toUs = TRUE, fromTgt = TRUE, mcast;
 
@@ -1287,6 +1520,7 @@ static VOID XmtlRxData(XMTL_CTX *c, IWL_RX_MPDU_DESC *d, PUCHAR f, ULONG flen, U
         for (k = 0; k < 6; k++) if (f[16 + k] != p->Mac[k]) own = FALSE;
         if (own) return;
     }
+    hl0 = hl;                                          /* QoS control sits right after addr3/seq */
     if (fc & 0x0080) hl += 2;                          /* QoS control */
     if (d->mac_flags2 & IWL_RX_MPDU_MFLG2_PAD) hl += 2;
     if (flen < hl + 8) { p->P7RxDrop++; return; }
@@ -1307,18 +1541,20 @@ static VOID XmtlRxData(XMTL_CTX *c, IWL_RX_MPDU_DESC *d, PUCHAR f, ULONG flen, U
     type = (pl[6] << 8) | pl[7];
     if (!(fc & 0x4000) && type != 0x888E) { p->P7RxDrop++; return; }   /* only EAPOL in the clear */
     pl += 8; plen -= 8;
-    if (plen > XMTL_MTU || c->RxEthHead - c->RxEthTail >= XMTL_RXETH_SLOTS) { p->P7RxDrop++; return; }
+    if (plen > XMTL_MTU) { p->P7RxDrop++; return; }
 
-    k = c->RxEthHead & (XMTL_RXETH_SLOTS - 1);
-    out = g_RxEth[k];
+    out = g_EthTmp;
     NdisMoveMemory(out, f + 4, 6);                     /* DA = addr1 */
     NdisMoveMemory(out + 6, f + 16, 6);                /* SA = addr3 */
     out[12] = (UCHAR)(type >> 8); out[13] = (UCHAR)type;
     NdisMoveMemory(out + 14, pl, plen);
-    c->RxEthLen[k] = 14 + plen;
-    c->RxEthHead++;
     p->P7DataRx++;
     if (type == 0x888E) p->P7EapolRx++;
+
+    if ((fc & 0x0080) && !mcast)                       /* QoS unicast: maybe in a BA session */
+        XmtlRxReorder(c, d, f[hl0] & 0x0F, out, 14 + plen);
+    else
+        XmtlRxEnqueue(c, out, 14 + plen);
 }
 
 static VOID XmtlHandleMpdu(XMTL_CTX *c, PUCHAR pkt, ULONG len)
@@ -1373,6 +1609,26 @@ static VOID XmtlHandleMpdu(XMTL_CTX *c, PUCHAR pkt, ULONG len)
                 c->RespIeLen = blen - 6 > sizeof(c->RespIes) ? sizeof(c->RespIes) : blen - 6;
                 NdisMoveMemory(c->RespIes, body + 6, c->RespIeLen);
                 c->AssocRx = TRUE;
+            } else if (type == 0 && sub == 13 && blen >= 9 && body[0] == 3 && body[1] == 0 && c->Assoc) {
+                /* ADDBA request: the worker sets up the firmware session and answers */
+                p->P8AddbaReqs++;
+                if (c->BaReqCount < 4) {
+                    c->BaReq[c->BaReqCount].Token   = body[2];
+                    c->BaReq[c->BaReqCount].Params  = (USHORT)(body[3] | (body[4] << 8));
+                    c->BaReq[c->BaReqCount].Timeout = (USHORT)(body[5] | (body[6] << 8));
+                    c->BaReq[c->BaReqCount].Ssn     = (USHORT)((body[7] | (body[8] << 8)) >> 4);
+                    c->BaReq[c->BaReqCount].Tid     = (UCHAR)((c->BaReq[c->BaReqCount].Params >> 2) & 0x0F);
+                    c->BaReq[c->BaReqCount].Del     = FALSE;
+                    c->BaReqCount++;
+                }
+            } else if (type == 0 && sub == 13 && blen >= 6 && body[0] == 3 && body[1] == 2 && c->Assoc) {
+                /* DELBA from the router: drop that session */
+                USHORT prm = (USHORT)(body[2] | (body[3] << 8));
+                if ((prm & 0x0800) && c->BaReqCount < 4) {       /* sent by the originator (the AP) */
+                    c->BaReq[c->BaReqCount].Tid = (UCHAR)(prm >> 12);
+                    c->BaReq[c->BaReqCount].Del = TRUE;
+                    c->BaReqCount++;
+                }
             } else if (type == 0 && (sub == 12 || sub == 10) && blen >= 2) {  /* deauth/disassoc */
                 p->P7DeauthReason = 0x10000 | sub << 24 | body[0] | (body[1] << 8);
                 if (c->Assoc && !c->DisconnectReq) {
@@ -1461,6 +1717,7 @@ static VOID XmtlHandleMpdu(XMTL_CTX *c, PUCHAR pkt, ULONG len)
     n->Gen = gen;
     n->Seen++;
     n->Stale = 0;
+    n->SeenMs = XmtlNowMs();
     n->Cap       = f[hdrLen + 10] | (f[hdrLen + 11] << 8);
     n->BeaconInt = f[hdrLen + 8]  | (f[hdrLen + 9]  << 8);
 
@@ -1671,13 +1928,10 @@ static ULONG XmtlBuildScan(XMTL_CTX *c)
  * Results arrive through the RX poll; SCAN_COMPLETE clears Scanning. */
 static BOOLEAN XmtlStartScanAsync(XMTL_CTX *c)
 {
-    ULONG i;
     if (c->Scanning || c->FwDead)
         return FALSE;
     if (XmtlBuildScan(c) == 0)
         return FALSE;
-    for (i = 0; i < c->P->P5Nets; i++)
-        if (c->Net[i].Stale < 255) c->Net[i].Stale++;
     c->P->P5ScanStatus = 0;
     c->Scanning  = TRUE;
     c->ScanStart = XmtlNowMs();
@@ -1944,6 +2198,8 @@ static XMTL_PROBE g_ProbeSnap;
 static VOID NTAPI XmtlConnectWorkItem(PNDIS_WORK_ITEM Wi, PVOID Context);
 static BOOLEAN XmtlMacAssoc(XMTL_CTX *c, BOOLEAN assoc, USHORT aid);
 static BOOLEAN XmtlSsidEq(const NDIS_802_11_SSID *a, const NDIS_802_11_SSID *b);
+static VOID XmtlPostAssocRates(XMTL_CTX *c);
+static VOID XmtlDataQueueAdd(XMTL_CTX *c);
 static XMTL_NET   g_NetSnap[XMTL_MAX_NETS];
 
 /* PASSIVE_LEVEL: copy state under the lock, then write it to the registry
@@ -1968,73 +2224,16 @@ static VOID NTAPI XmtlSaveWorkItem(PNDIS_WORK_ITEM Wi, PVOID Context)
 
 /* Periodic poll (DISPATCH_LEVEL). Interrupts stay masked; this replaces
  * the ISR/DPC for now. */
-static VOID NTAPI XmtlTimer(PVOID S1, PVOID Context, PVOID S2, PVOID S3)
+/* Media status + received frames to NDIS, without holding our lock.
+ * Called from the poll timer and the interrupt DPC. DISPATCH_LEVEL. */
+static VOID XmtlIndicatePending(XMTL_CTX *c)
 {
-    XMTL_CTX *c = (XMTL_CTX *)Context;
-    ULONG v, now, tail, head, i;
-    BOOLEAN indConn, indDisc;
-    UNREFERENCED_PARAMETER(S1); UNREFERENCED_PARAMETER(S2); UNREFERENCED_PARAMETER(S3);
+    ULONG tail, head, i;
+    BOOLEAN indConn, indDisc, resume;
 
     NdisDprAcquireSpinLock(&c->Lock);
-    now = XmtlNowMs();
-    if (c->Running && !c->FwDead && !c->ConnectBusy) {
-        c->P->P6Polls++;
-        XmtlRxProcess(c, 0xFF, 0xFF, 0);
-
-        v = RD(CSR_INT);
-        if (v == 0xFFFFFFFF || (v & XMTL_FW_ERR_BITS)) {
-            c->FwDead      = TRUE;
-            c->Scanning    = FALSE;
-            c->P->FwErrInt = v;
-            c->P->P6Status = 96;
-            c->SaveWanted  = TRUE;
-            if (c->Assoc) { c->Assoc = FALSE; c->IndicateDisconnect = TRUE; }
-        } else {
-            if (v)
-                WR(CSR_INT, v);            /* ack RX/TX status bits */
-            if (c->Scanning && now - c->ScanStart > 20000)
-                c->Scanning = FALSE;       /* lost SCAN_COMPLETE; allow a new one */
-            if (c->Assoc) {
-                c->ScanRequested = FALSE;  /* no off-channel scans while connected */
-            } else if (!c->Scanning &&
-                (c->ScanRequested || now - c->LastScanEnd > XMTL_RESCAN_MS)) {
-                c->ScanRequested = FALSE;
-                XmtlStartScanAsync(c);
-            }
-        }
-    }
-
-    /* WPA2 handshake never finished: drop the link so WZC can retry */
-    if (c->Assoc && !c->PtkSet && c->P->P7Rsn && !c->DisconnectReq &&
-        now - c->AssocMs > 30000) {
-        c->DisconnectReq    = TRUE;
-        c->DisconnectDeauth = TRUE;
-        c->P->P7DiscReason  = 3;
-        c->P->P7HsTimeouts++;
-    }
-
-    /* connect / disconnect / key install run in one PASSIVE work item */
-    if (c->Running && !c->FwDead && !c->ConnInFlight &&
-        (c->DisconnectReq || c->KeyQCount ||
-         (c->ConnectPending && now - c->LastConnectMs > 5000))) {
-        c->ConnInFlight = TRUE;
-        NdisInitializeWorkItem(&c->ConnWi, XmtlConnectWorkItem, c);
-        NdisScheduleWorkItem(&c->ConnWi);
-    }
-
-    if (c->Assoc && now - c->LastSaveMs > 5000) {   /* keep counters fresh in the registry */
-        c->LastSaveMs = now;
-        c->SaveWanted = TRUE;
-    }
-    /* one registry save at a time; the work item clears SaveInFlight */
-    if (c->Running && c->SaveWanted && !c->SaveInFlight) {
-        c->SaveWanted   = FALSE;
-        c->SaveInFlight = TRUE;
-        NdisInitializeWorkItem(&c->SaveWi, XmtlSaveWorkItem, c);
-        NdisScheduleWorkItem(&c->SaveWi);
-    }
-
-    /* collect indications; they are made without holding our lock */
+    if (c->IndBusy) { NdisDprReleaseSpinLock(&c->Lock); return; }
+    c->IndBusy = TRUE;
     indConn = c->IndicateConnect;
     indDisc = c->IndicateDisconnect;
     c->IndicateConnect = c->IndicateDisconnect = FALSE;
@@ -2063,11 +2262,137 @@ static VOID NTAPI XmtlTimer(PVOID S1, PVOID Context, PVOID S2, PVOID S3)
         NDIS_SET_PACKET_STATUS(pk, NDIS_STATUS_RESOURCES);   /* protocols copy now; slot reusable */
         NdisMIndicateReceivePacket(c->Mp, &pk, 1);
     }
-    if (tail != head) {
-        NdisDprAcquireSpinLock(&c->Lock);
-        c->RxEthTail = head;
-        NdisDprReleaseSpinLock(&c->Lock);
+    NdisDprAcquireSpinLock(&c->Lock);
+    if (tail != head) c->RxEthTail = head;
+    c->IndBusy = FALSE;
+    resume = c->TxBlocked && (c->DataOut < XMTL_DATA_SLOTS / 2 || !c->DataQReady);
+    if (resume) c->TxBlocked = FALSE;
+    NdisDprReleaseSpinLock(&c->Lock);
+    if (resume)
+        NdisMSendResourcesAvailable(c->Mp);            /* NDIS re-sends what we bounced */
+}
+
+/* ---- interrupts (legacy INTx; XP has no MSI) ---- */
+static VOID NTAPI XmtlIsr(PBOOLEAN Recognized, PBOOLEAN QueueDpc, NDIS_HANDLE Ctx)
+{
+    XMTL_CTX *c = (XMTL_CTX *)Ctx;
+    ULONG v;
+    *Recognized = FALSE;
+    *QueueDpc = FALSE;
+    if (!c->IntEnabled || !c->Regs) return;
+    v = RD(CSR_INT);
+    if (v == 0xFFFFFFFF || !(v & XMTL_INT_MASK)) return;   /* shared line: not ours */
+    WR(CSR_INT_MASK, 0);                                 /* drop the line; DPC re-enables */
+    c->P->P8Isr++;
+    *Recognized = TRUE;
+    *QueueDpc = TRUE;
+}
+
+static VOID NTAPI XmtlHandleInterrupt(NDIS_HANDLE Ctx)
+{
+    XMTL_CTX *c = (XMTL_CTX *)Ctx;
+    ULONG v, fh;
+
+    v = RD(CSR_INT);
+    if (v != 0xFFFFFFFF) WR(CSR_INT, v);                 /* ack */
+    fh = RD(CSR_FH_INT_STATUS);
+    if (fh != 0xFFFFFFFF && fh) WR(CSR_FH_INT_STATUS, fh);
+
+    NdisDprAcquireSpinLock(&c->Lock);
+    c->P->P8IntDpc++;
+    if (v == 0xFFFFFFFF || (v & XMTL_FW_ERR_BITS)) {
+        if (!c->FwDead) {
+            c->FwDead      = TRUE;
+            c->Scanning    = FALSE;
+            c->P->FwErrInt = v;
+            c->P->P6Status = 96;
+            c->SaveWanted  = TRUE;
+            if (c->Assoc) { c->Assoc = FALSE; c->IndicateDisconnect = TRUE; XmtlLogDisc(c, 6); }
+        }
+    } else if (c->Running && !c->ConnectBusy) {
+        XmtlRxProcess(c, 0xFF, 0xFF, 0);
     }
+    NdisDprReleaseSpinLock(&c->Lock);
+
+    XmtlIndicatePending(c);
+    if (c->IntEnabled && !c->FwDead)
+        WR(CSR_INT_MASK, XMTL_INT_MASK);
+}
+
+static VOID NTAPI XmtlTimer(PVOID S1, PVOID Context, PVOID S2, PVOID S3)
+{
+    XMTL_CTX *c = (XMTL_CTX *)Context;
+    ULONG v, now;
+    UNREFERENCED_PARAMETER(S1); UNREFERENCED_PARAMETER(S2); UNREFERENCED_PARAMETER(S3);
+
+    NdisDprAcquireSpinLock(&c->Lock);
+    now = XmtlNowMs();
+    if (c->Running && !c->FwDead && !c->ConnectBusy) {
+        c->P->P6Polls++;
+        XmtlRxProcess(c, 0xFF, 0xFF, 0);
+
+        v = RD(CSR_INT);
+        if (v == 0xFFFFFFFF || (v & XMTL_FW_ERR_BITS)) {
+            c->FwDead      = TRUE;
+            c->Scanning    = FALSE;
+            c->P->FwErrInt = v;
+            c->P->P6Status = 96;
+            c->SaveWanted  = TRUE;
+            if (c->Assoc) { c->Assoc = FALSE; c->IndicateDisconnect = TRUE; XmtlLogDisc(c, 6); }
+        } else {
+            if (v && !c->IntEnabled)
+                WR(CSR_INT, v);            /* polling mode: ack RX/TX status bits */
+            if (c->Scanning && now - c->ScanStart > 20000)
+                c->Scanning = FALSE;       /* lost SCAN_COMPLETE; allow a new one */
+            if (c->Assoc) {
+                c->ScanRequested = FALSE;  /* no off-channel scans while connected */
+            } else if (!c->Scanning &&
+                (c->ScanRequested || now - c->LastScanEnd > XMTL_RESCAN_MS)) {
+                c->ScanRequested = FALSE;
+                XmtlStartScanAsync(c);
+            }
+        }
+    }
+
+    /* WPA2 handshake never finished: drop the link so WZC can retry */
+    if (c->Assoc && !c->PtkSet && c->P->P7Rsn && !c->DisconnectReq &&
+        now - c->AssocMs > 30000) {
+        c->DisconnectReq    = TRUE;
+        c->DisconnectDeauth = TRUE;
+        c->P->P7DiscReason  = 3;
+        c->P->P7HsTimeouts++;
+    }
+
+    /* connect / disconnect / key install run in one PASSIVE work item */
+    if (c->Running && !c->FwDead && !c->ConnInFlight &&
+        (c->DisconnectReq || c->KeyQCount || c->BaReqCount ||
+         (c->ConnectPending && now - c->LastConnectMs > 5000))) {
+        c->ConnInFlight = TRUE;
+        NdisInitializeWorkItem(&c->ConnWi, XmtlConnectWorkItem, c);
+        NdisScheduleWorkItem(&c->ConnWi);
+    }
+
+    if (c->Assoc && now - c->LastSaveMs > 5000) {   /* keep counters fresh in the registry */
+        c->LastSaveMs = now;
+        c->SaveWanted = TRUE;
+    }
+    /* one registry save at a time; the work item clears SaveInFlight */
+    if (c->Running && c->SaveWanted && !c->SaveInFlight) {
+        c->SaveWanted   = FALSE;
+        c->SaveInFlight = TRUE;
+        NdisInitializeWorkItem(&c->SaveWi, XmtlSaveWorkItem, c);
+        NdisScheduleWorkItem(&c->SaveWi);
+    }
+
+    /* reorder holes that never got filled (Linux uses ~100 ms) */
+    {
+        ULONG bs;
+        for (bs = 0; bs < XMTL_BA_SESSIONS; bs++)
+            if (c->Ba[bs].Active && c->Ba[bs].Stored && now - c->Ba[bs].StoreMs > 100)
+                XmtlBaFlush(c, bs);
+    }
+    NdisDprReleaseSpinLock(&c->Lock);
+    XmtlIndicatePending(c);
 }
 
 /* Stop for system shutdown: may run at high IRQL, so no sleeps or locks. */
@@ -2110,6 +2435,8 @@ static BOOLEAN XmtlCmdSyncL(XMTL_CTX *c, UCHAR group, UCHAR cmd,
         NdisReleaseSpinLock(&c->Lock);
         if (found)
             return TRUE;
+        if (c->FwDead)
+            return FALSE;
         if (v == 0xFFFFFFFF || (v & XMTL_FW_ERR_BITS)) {
             c->P->FwErrInt = v;
             c->FwDead = TRUE;
@@ -2132,6 +2459,8 @@ static BOOLEAN XmtlWaitFlagL(XMTL_CTX *c, volatile BOOLEAN *flag, ULONG timeoutM
         NdisReleaseSpinLock(&c->Lock);
         if (*flag)
             return TRUE;
+        if (c->FwDead)
+            return FALSE;
         if (v == 0xFFFFFFFF || (v & XMTL_FW_ERR_BITS)) {
             c->P->FwErrInt = v;
             c->FwDead = TRUE;
@@ -2188,7 +2517,51 @@ static VOID XmtlTxMgmtLocked(XMTL_CTX *c, const UCHAR *hdr24, const UCHAR *body,
 
     c->TxOut++;
     c->MgmtWp++;
-    WR(HBUS_TARG_WRPTR, (c->MgmtWp & 0xFFFF) | (c->MgmtQid << 16));
+    WR(HBUS_TARG_WRPTR, (c->MgmtWp & 0xFFFF) | (c->MgmtQid << 16));   /* wraps at 65536 on AX210 */
+}
+
+/* QoS data on the TID 0 queue (Linux iwl_txq_gen2_build_tx): TB0 = first
+ * 20 bytes, TB1 = rest of TX cmd + 802.11 header padded to 4, TB2 = body.
+ * Caller holds c->Lock and has checked DataOut. */
+static VOID XmtlTxDataLocked(XMTL_CTX *c, const UCHAR *hdr, ULONG hlen,
+                             const UCHAR *body, ULONG blen, USHORT txFlags)
+{
+    ULONG idx  = c->DataWp & (XMTL_DATAQ_SIZE - 1);
+    ULONG slot = c->DataWp & (XMTL_DATA_SLOTS - 1);
+    PUCHAR buf = c->DataBlk + slot * XMTL_TX_SLOT_SIZE;
+    PUCHAR dev = buf + 64;
+    IWL_TX_CMD_GEN3 *tx = (IWL_TX_CMD_GEN3 *)(dev + 4);
+    ULONGLONG pa = XmtlPa64(c->DataBlkPa) + slot * XMTL_TX_SLOT_SIZE;
+    IWL_TFH_TFD *tfd = &c->DataTfd[idx];
+    ULONG devLen = 4 + sizeof(IWL_TX_CMD_GEN3) + hlen;
+    ULONG tb1 = (devLen - IWL_FIRST_TB_SIZE + 3) & ~3u;
+    ULONG bodyOff = IWL_FIRST_TB_SIZE + tb1;
+
+    NdisZeroMemory(buf, 64 + bodyOff);
+    dev[0] = TX_CMD;
+    dev[1] = 0;
+    *(USHORT *)(dev + 2) = (USHORT)(QUEUE_TO_SEQ(c->DataQid) | INDEX_TO_SEQ(idx));
+    tx->len            = (USHORT)(hlen + blen);
+    tx->flags          = txFlags;
+    tx->offload_assist = (USHORT)(((hlen / 2) << TX_CMD_OFFLD_MH_SIZE) | ((hlen & 3) ? (1 << 13) : 0));
+    tx->rate_n_flags   = 0;                         /* rate control (TLC) picks */
+    NdisMoveMemory(dev + 4 + sizeof(IWL_TX_CMD_GEN3), hdr, hlen);
+    NdisMoveMemory(dev + bodyOff, body, blen);
+    NdisMoveMemory(buf, dev, IWL_FIRST_TB_SIZE);
+
+    NdisZeroMemory(tfd, sizeof(*tfd));
+    tfd->tbs[0].addr   = pa;
+    tfd->tbs[0].tb_len = IWL_FIRST_TB_SIZE;
+    tfd->tbs[1].addr   = pa + 64 + IWL_FIRST_TB_SIZE;
+    tfd->tbs[1].tb_len = (USHORT)tb1;
+    tfd->tbs[2].addr   = pa + 64 + bodyOff;
+    tfd->tbs[2].tb_len = (USHORT)blen;
+    tfd->num_tbs = 3;
+    c->DataBc[idx] = (USHORT)((hlen + blen) & 0x3FFF);
+
+    c->DataOut++;
+    c->DataWp++;
+    WR(HBUS_TARG_WRPTR, (c->DataWp & 0xFFFF) | (c->DataQid << 16));   /* wraps at 65536 on AX210 */
 }
 
 static VOID XmtlMgmtHdr(XMTL_CTX *c, PUCHAR h, UCHAR subtype)
@@ -2218,6 +2591,78 @@ static ULONG XmtlSendMgmtL(XMTL_CTX *c, UCHAR subtype, const UCHAR *body, ULONG 
 
 static UCHAR g_AssocBody[256];
 
+/* Find an IE in a cached BSS. For vendor IEs (221) pass the 4-byte OUI+type. */
+static const UCHAR *XmtlFindIe(const XMTL_NET *n, UCHAR id, ULONG ouiType, UCHAR *lenOut)
+{
+    ULONG at = 12;
+    while (at + 2 <= n->IeLen) {
+        UCHAR eid = n->Ies[at], el = n->Ies[at + 1];
+        const UCHAR *d = &n->Ies[at + 2];
+        if (at + 2 + el > n->IeLen) break;
+        if (eid == id) {
+            if (id != 221 ||
+                (el >= 4 && (((ULONG)d[0] << 24) | ((ULONG)d[1] << 16) | ((ULONG)d[2] << 8) | d[3]) == ouiType)) {
+                *lenOut = el;
+                return d;
+            }
+        }
+        at += 2 + el;
+    }
+    return NULL;
+}
+
+/* Work out what the AP supports: HT, WMM, protection, legacy rates. */
+static VOID XmtlParseApCaps(XMTL_CTX *c, const XMTL_NET *n)
+{
+    static const UCHAR rv[12] = { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };
+    const UCHAR *ht, *op, *wmm, *erp;
+    UCHAR hl = 0, ol = 0, wl = 0, el = 0;
+    ULONG i, k;
+
+    c->HtOn = c->WmmOn = c->HtMimo = c->HtSmpsDyn = c->CtsProt = FALSE;
+    c->ApHtCap = 0; c->ApMcs[0] = c->ApMcs[1] = 0; c->HtProtMode = 0;
+
+    c->LegacyBits = 0;
+    for (i = 0; i < n->NRates; i++)
+        for (k = 0; k < 12; k++)
+            if ((n->Rates[i] & 0x7F) == rv[k]) c->LegacyBits |= (USHORT)(1 << k);
+    if (n->Channel > 14) c->LegacyBits &= ~0x000F;     /* no CCK on 5 GHz */
+    if (!c->LegacyBits) c->LegacyBits = (n->Channel > 14) ? 0x0FF0 : 0x0FFF;
+
+    wmm = XmtlFindIe(n, 221, 0x0050F202, &wl);
+    if (wmm && wl >= 24 && wmm[4] == 1) {               /* WMM parameter element */
+        c->WmmOn = TRUE;
+        for (i = 0; i < 4; i++) {
+            const UCHAR *r = wmm + 8 + i * 4;
+            ULONG aci = (r[0] >> 5) & 3;
+            NdisMoveMemory(c->WmmAc[aci], r, 4);
+        }
+    } else if (wmm && wl >= 7) {
+        c->WmmOn = TRUE;                                /* info element only: defaults */
+        NdisZeroMemory(c->WmmAc, sizeof(c->WmmAc));
+    }
+    ht = XmtlFindIe(n, 45, 0, &hl);
+    if (ht && hl >= 26 && c->WmmOn) {
+        c->HtOn    = TRUE;
+        c->ApHtCap = (USHORT)(ht[0] | (ht[1] << 8));
+        c->ApMcs[0] = ht[3];
+        c->ApMcs[1] = ht[4];
+        if (((c->ApHtCap >> 2) & 3) == 1) c->HtSmpsDyn = TRUE;
+        c->HtMimo = c->ApMcs[1] != 0 && ((c->ApHtCap >> 2) & 3) != 0;
+    }
+    op = XmtlFindIe(n, 61, 0, &ol);
+    if (op && ol >= 22) c->HtProtMode = op[2] & 3;
+    erp = XmtlFindIe(n, 42, 0, &el);
+    if (erp && el >= 1 && (erp[0] & 0x02)) c->CtsProt = TRUE;
+
+    c->P->P8Ht = (c->HtOn ? 1 : 0) | (c->WmmOn ? 2 : 0) | (c->HtMimo ? 4 : 0) |
+                 ((c->HtOn && (c->ApHtCap & 0x20)) ? 8 : 0) |
+                 ((c->HtOn && (c->ApHtCap & 0x01)) ? 0x10 : 0) | (c->CtsProt ? 0x20 : 0);
+    c->P->P8ApHtCap = c->ApHtCap;
+    c->P->P8ApMcs   = c->ApMcs[0] | (c->ApMcs[1] << 8);
+    c->P->P8HtProt  = c->HtProtMode;
+}
+
 static ULONG XmtlBuildAssocReq(XMTL_CTX *c, const XMTL_NET *n, BOOLEAN rsn)
 {
     static const UCHAR rates24[] = { 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24 };
@@ -2233,7 +2678,6 @@ static ULONG XmtlBuildAssocReq(XMTL_CTX *c, const XMTL_NET *n, BOOLEAN rsn)
     PUCHAR b = g_AssocBody;
     ULONG at = 0;
     USHORT cap = 0x0001;                            /* ESS */
-    UNREFERENCED_PARAMETER(c);
 
     if (n->Cap & 0x0010) cap |= 0x0010;             /* privacy */
     if (n->Cap & 0x0020) cap |= 0x0020;             /* short preamble */
@@ -2254,6 +2698,22 @@ static ULONG XmtlBuildAssocReq(XMTL_CTX *c, const XMTL_NET *n, BOOLEAN rsn)
     if (rsn) {
         NdisMoveMemory(b + at, rsnIe, sizeof(rsnIe)); at += sizeof(rsnIe);
     }
+    if (c->HtOn) {                                  /* HT capabilities: 2x2, 20 MHz */
+        static const UCHAR htIe[28] = {
+            45, 26,
+            0xAD, 0x01,                             /* LDPC, SMPS off, SGI20, TX STBC, RX STBC 1 */
+            0x1B,                                   /* A-MPDU 64K, density 8 us */
+            0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0,     /* RX MCS 0-15 */
+            0, 0, 0x01, 0, 0, 0,                    /* TX MCS set defined */
+            0, 0,                                   /* HT extended caps */
+            0, 0, 0, 0,                             /* TX beamforming */
+            0 };                                    /* ASEL */
+        NdisMoveMemory(b + at, htIe, sizeof(htIe)); at += sizeof(htIe);
+    }
+    if (c->WmmOn) {                                 /* WMM information element */
+        static const UCHAR wmmIe[9] = { 221, 7, 0x00, 0x50, 0xF2, 0x02, 0x00, 0x01, 0x00 };
+        NdisMoveMemory(b + at, wmmIe, sizeof(wmmIe)); at += sizeof(wmmIe);
+    }
     return at;
 }
 
@@ -2269,6 +2729,109 @@ static BOOLEAN XmtlMacAssoc(XMTL_CTX *c, BOOLEAN assoc, USHORT aid)
     mac.is_assoc     = assoc ? 1 : 0;
     mac.assoc_id     = aid;
     return XmtlCmdSyncL(c, MAC_CONF_GROUP, MAC_CONFIG_CMD, &mac, sizeof(mac), 500);
+}
+
+/* After association (Linux bss_info_changed + rs_fw_rate_init):
+ * EDCA/HT protection on the link, then the rate-control (TLC) config. */
+static VOID XmtlPostAssocRates(XMTL_CTX *c)
+{
+    XMTL_PROBE *p = c->P;
+    IWL_LINK_CONFIG_CMD link;
+    IWL_TLC_CONFIG_CMD tlc;
+    ULONG i;
+
+    p->P8PostAssoc = 0;
+    NdisMoveMemory(&link, &c->LinkCmd, sizeof(link));
+    link.action = FW_CTXT_ACTION_MODIFY;
+    link.modify_mask = LINK_CONTEXT_MODIFY_QOS_PARAMS | LINK_CONTEXT_MODIFY_PROTECT_FLAGS;
+    link.protection_flags = 0;
+    if (c->CtsProt) link.protection_flags |= LINK_PROT_FLG_TGG_PROTECT;
+    if (c->HtOn && (c->HtProtMode == 1 || c->HtProtMode == 3))
+        link.protection_flags |= LINK_PROT_FLG_HT_PROT;
+    link.qos_flags = 0;
+    if (c->WmmOn) {
+        link.qos_flags |= MAC_QOS_FLG_UPDATE_EDCA;
+        for (i = 0; i < 4; i++) {                      /* WMM ACI 0 BE, 1 BK, 2 VI, 3 VO */
+            static const UCHAR aciToUcode[4] = { 1, 0, 2, 3 };
+            const UCHAR *r = c->WmmAc[i];
+            IWL_AC_QOS *ac = &link.ac[aciToUcode[i]];
+            if (!r[0] && !r[1]) continue;              /* no parameters: keep defaults */
+            ac->aifsn     = r[0] & 0x0F;
+            ac->cw_min    = (USHORT)((1 << (r[1] & 0x0F)) - 1);
+            ac->cw_max    = (USHORT)((1 << (r[1] >> 4)) - 1);
+            ac->edca_txop = (USHORT)((r[2] | (r[3] << 8)) * 32);
+        }
+    }
+    if (c->HtOn) link.qos_flags |= MAC_QOS_FLG_TGN;
+    if (XmtlCmdSyncL(c, MAC_CONF_GROUP, LINK_CONFIG_CMD, &link, sizeof(link), 500)) {
+        p->P8PostAssoc |= 1;
+        link.modify_mask = 0;
+        NdisMoveMemory(&c->LinkCmd, &link, sizeof(link));
+    }
+    if (c->FwDead) return;
+
+    NdisZeroMemory(&tlc, sizeof(tlc));
+    tlc.sta_id       = 0;
+    tlc.max_ch_width = 0;                              /* 20 MHz */
+    tlc.chains       = (UCHAR)(p->TxChains & 3 ? p->TxChains & 3 : 1);
+    tlc.non_ht_rates = c->LegacyBits;
+    tlc.mode         = IWL_TLC_MNG_MODE_NON_HT;
+    if (c->HtOn) {
+        tlc.mode = IWL_TLC_MNG_MODE_HT;
+        tlc.ht_rates[0][0] = c->ApMcs[0];
+        tlc.ht_rates[1][0] = c->HtMimo ? c->ApMcs[1] : 0;
+        if (c->ApHtCap & 0x0020) tlc.sgi_ch_width_supp = 1;            /* SGI 20 */
+        if (c->ApHtCap & 0x0001) tlc.flags |= IWL_TLC_MNG_CFG_FLAGS_LDPC;
+        if ((c->ApHtCap & 0x0300) && tlc.chains == 3) tlc.flags |= IWL_TLC_MNG_CFG_FLAGS_STBC;
+    }
+    if (XmtlCmdSyncL(c, DATA_PATH_GROUP, TLC_MNG_CONFIG_CMD, &tlc, sizeof(tlc), 500))
+        p->P8PostAssoc |= 2;
+    if (c->HtOn && (p->P8PostAssoc & 2))
+        p->P8PostAssoc |= 4;                           /* HT rates live */
+
+    /* what XP shows as "Speed" (100 bps units) */
+    if (c->HtOn)
+        p->P8LinkSpeed = c->HtMimo ? ((c->ApHtCap & 0x20) ? 1444000 : 1300000)
+                                   : ((c->ApHtCap & 0x20) ?  722000 :  650000);
+    else
+        p->P8LinkSpeed = 540000;
+}
+
+/* TID 0 QoS data queue (Linux allocates per TID on first use). Not fatal. */
+static VOID XmtlDataQueueAdd(XMTL_CTX *c)
+{
+    IWL_SCD_QUEUE_CFG_CMD q;
+    c->P->P8DataQ = 0;
+    NdisAcquireSpinLock(&c->Lock);
+    c->DataQReady = FALSE;
+    NdisReleaseSpinLock(&c->Lock);
+    if (!c->WmmOn || !c->DataTfd) { c->P->P8DataQ = c->DataTfd ? 2 : 3; return; }
+    NdisZeroMemory(c->DataTfd, sizeof(IWL_TFH_TFD) * XMTL_DATAQ_SIZE);
+    NdisZeroMemory(c->DataBc, XMTL_BC_ENTRIES * sizeof(USHORT));
+    NdisZeroMemory(&q, sizeof(q));
+    q.operation = IWL_SCD_QUEUE_ADD;
+    q.sta_mask  = 1;
+    q.tid       = 0;
+    q.cb_size   = 8 - 3;                              /* TFD_QUEUE_CB_SIZE(256) */
+    q.bc_dram_addr   = XmtlPa64(c->DataBcPa);
+    q.tfdq_dram_addr = XmtlPa64(c->DataTfdPa);
+    if (!XmtlCmdSyncL(c, DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD, &q, sizeof(q), 500)) {
+        c->P->P8DataQ = 0x100;
+        return;
+    }
+    {
+        IWL_TX_QUEUE_CFG_RSP *r = (IWL_TX_QUEUE_CFG_RSP *)(c->Pkt + sizeof(IWL_RX_PACKET_HDR));
+        NdisAcquireSpinLock(&c->Lock);
+        c->DataQid = r->queue_number;
+        c->DataWp  = r->write_pointer;
+        c->DataOut = 0;
+        c->DataSeq = 0;
+        c->TxBlocked = FALSE;
+        c->DataQReady = TRUE;
+        NdisReleaseSpinLock(&c->Lock);
+        c->P->P8DataQ = 1;
+        c->P->P8DataQid = r->queue_number;
+    }
 }
 
 /* Undo everything the connect attempt set up, newest first. */
@@ -2355,11 +2918,23 @@ static VOID XmtlConnect(XMTL_CTX *c)
     }
     if (best != 0xFFFFFFFF)
         NdisMoveMemory(&tgt, &c->Net[best], sizeof(tgt));
+    {
+        ULONG v = 0, k, ln = c->DesiredSsid.SsidLength > 32 ? 32 : c->DesiredSsid.SsidLength;
+        for (k = 0; k < p->P5Nets; k++) if (XMTL_NET_VISIBLE(&c->Net[k])) v++;
+        p->P8VisibleAtConnect = v;
+        NdisZeroMemory(p->P8WantSsid, sizeof(p->P8WantSsid));
+        NdisMoveMemory(p->P8WantSsid, c->DesiredSsid.Ssid, ln);
+    }
     NdisReleaseSpinLock(&c->Lock);
     if (best == 0xFFFFFFFF) { p->P7NoMatch++; return; }   /* SSID not in scan list */
 
     p->P7Attempts++;
     p->P7Status = 1; p->P7Step = 0;
+    {   /* device power: stay awake (Linux power_scheme=CAM) */
+        USHORT dp[2] = { 0, 0 };
+        p->P8Power = 0;
+        if (XmtlCmdSyncL(c, LEGACY_GROUP, POWER_TABLE_CMD, dp, sizeof(dp), 500)) p->P8Power |= 1;
+    }
     p->P7AuthTxStatus = p->P7AuthStatus = p->P7AssocTxStatus = p->P7AssocStatus = 0xFFFF;
     p->P7Aid = 0; p->P7DeauthReason = 0; p->P7EapolSeen = 0; p->P7SessionStatus = 0;
     p->P7CleanupOk = 0; p->P7FromAp = p->P7ToUs = p->P7LastFc = 0;
@@ -2370,6 +2945,7 @@ static VOID XmtlConnect(XMTL_CTX *c)
     NdisMoveMemory(p->P7Ssid, tgt.Ssid, tgt.SsidLen);
     p->P7Channel = tgt.Channel;
     p->P7Signal  = (ULONG)(LONG)tgt.Dbm;
+    XmtlParseApCaps(c, &tgt);
     rsn = (c->AuthMode == Ndis802_11AuthModeWPA2PSK || c->AuthMode == Ndis802_11AuthModeWPA2);
     p->P7Rsn = rsn;
     p->P7AuthMode  = c->AuthMode;
@@ -2403,10 +2979,11 @@ static VOID XmtlConnect(XMTL_CTX *c)
     link.short_slot = (tgt.Channel > 14) ? 1 : ((tgt.Cap & 0x0400) ? 1 : 0);
     link.cck_short_preamble = (tgt.Cap & 0x0020) ? 1 : 0;
     /* default EDCA (BK, BE, VI, VO), fifos BK=0 BE=1 VI=2 VO=3 */
-    link.ac[0].cw_min = 15; link.ac[0].cw_max = 1023; link.ac[0].aifsn = 7; link.ac[0].fifos_mask = 1 << 0;
-    link.ac[1].cw_min = 15; link.ac[1].cw_max = 1023; link.ac[1].aifsn = 3; link.ac[1].fifos_mask = 1 << 1;
-    link.ac[2].cw_min = 7;  link.ac[2].cw_max = 15;   link.ac[2].aifsn = 2; link.ac[2].fifos_mask = 1 << 2; link.ac[2].edca_txop = 94 * 32;
-    link.ac[3].cw_min = 3;  link.ac[3].cw_max = 7;    link.ac[3].aifsn = 2; link.ac[3].fifos_mask = 1 << 3; link.ac[3].edca_txop = 47 * 32;
+    /* gen2 TX FIFOs: 0 = commands, 1 BK, 2 BE, 3 VI, 4 VO (Linux iwl_mvm_ac_to_gen2_tx_fifo) */
+    link.ac[0].cw_min = 15; link.ac[0].cw_max = 1023; link.ac[0].aifsn = 7; link.ac[0].fifos_mask = 1 << 1;
+    link.ac[1].cw_min = 15; link.ac[1].cw_max = 1023; link.ac[1].aifsn = 3; link.ac[1].fifos_mask = 1 << 2;
+    link.ac[2].cw_min = 7;  link.ac[2].cw_max = 15;   link.ac[2].aifsn = 2; link.ac[2].fifos_mask = 1 << 3; link.ac[2].edca_txop = 94 * 32;
+    link.ac[3].cw_min = 3;  link.ac[3].cw_max = 7;    link.ac[3].aifsn = 2; link.ac[3].fifos_mask = 1 << 4; link.ac[3].edca_txop = 47 * 32;
     link.bi = tgt.BeaconInt ? tgt.BeaconInt : 100;
     link.dtim_interval = link.bi;
     link.modify_mask = 0;
@@ -2493,8 +3070,23 @@ static VOID XmtlConnect(XMTL_CTX *c)
     p->P7Status = 0;
     p->P7PostAssoc = 0;
     sta.assoc_id = p->P7Aid;                          /* Linux re-sends the station with the AID */
+    if (c->HtOn) {
+        sta.mimo = c->HtMimo ? 1 : 0;
+        sta.mimo_protection = (c->HtMimo && c->HtSmpsDyn) ? 1 : 0;
+    }
     if (XmtlCmdSyncL(c, MAC_CONF_GROUP, STA_CONFIG_CMD, &sta, sizeof(sta), 500)) p->P7PostAssoc |= 1;
     if (XmtlMacAssoc(c, TRUE, (USHORT)p->P7Aid)) { p->P7PostAssoc |= 2; c->MacAssoc = TRUE; }
+    if (c->FwDead) { p->P7Status = 77; goto out; }
+    {   /* MAC power: no power save, keep-alive 25 s (Linux iwl_mvm_power_build_cmd) */
+        UCHAR mp[40];                                  /* sizeof(struct iwl_mac_power_cmd) */
+        NdisZeroMemory(mp, sizeof(mp));
+        *(USHORT *)(mp + 6) = 25;                      /* keep_alive_seconds; id_and_color 0, flags 0 */
+        if (XmtlCmdSyncL(c, LEGACY_GROUP, MAC_PM_POWER_TABLE, mp, sizeof(mp), 500)) p->P8Power |= 2;
+    }
+    XmtlPostAssocRates(c);
+    if (c->FwDead) { p->P7Status = 77; goto out; }
+    if (c->QosTxAllowed) XmtlDataQueueAdd(c);
+    else p->P8DataQ = 4;                              /* off (registry QosTx = 1 turns it on) */
     if (c->FwDead) { p->P7Status = 77; goto out; }
 
     NdisAcquireSpinLock(&c->Lock);
@@ -2511,6 +3103,8 @@ static VOID XmtlConnect(XMTL_CTX *c)
     c->KeyQCount = 0;
     c->TxOut    = 0;
     c->RxEthTail = c->RxEthHead;
+    NdisZeroMemory(c->Ba, sizeof(c->Ba));
+    c->BaReqCount = 0;
     c->AssocMs  = XmtlNowMs();
     c->Assoc    = TRUE;
     c->IndicateConnect = TRUE;                        /* the timer tells NDIS / WZC */
@@ -2557,6 +3151,100 @@ static VOID XmtlInstallKey(XMTL_CTX *c, ULONG index, ULONGLONG rsc, const UCHAR 
     }
 }
 
+/* Remember the last 4 drops: code = reason | deauth reason << 8 | frame type << 24. */
+static VOID XmtlLogDisc(XMTL_CTX *c, ULONG reason)
+{
+    XMTL_PROBE *p = c->P;
+    ULONG d = p->P7DeauthReason;
+    ULONG code = (reason & 0xFF) | ((d & 0xFFFF) << 8) | (((d >> 24) & 0xFF) << 24);
+    NdisMoveMemory(&p->P8DiscLog[0], &p->P8DiscLog[2], 6 * sizeof(ULONG));
+    p->P8DiscLog[6] = code;
+    p->P8DiscLog[7] = (XmtlNowMs() - c->AssocMs) / 1000;
+}
+
+static BOOLEAN XmtlBaidRemove(XMTL_CTX *c, ULONG tid)
+{
+    IWL_RX_BAID_CFG_CMD b;
+    NdisZeroMemory(&b, sizeof(b));
+    b.action = IWL_RX_BAID_ACTION_REMOVE;
+    b.sta_id_mask = 1;
+    *(ULONG *)((PUCHAR)&b + 8) = tid;                  /* remove: { sta_id_mask, tid (le32) } */
+    return XmtlCmdSyncL(c, DATA_PATH_GROUP, RX_BAID_ALLOCATION_CONFIG_CMD, &b, sizeof(b), 500);
+}
+
+/* Answer one ADDBA request: firmware session first, then the response frame. */
+static VOID XmtlBaSetup(XMTL_CTX *c, UCHAR token, UCHAR tid, USHORT params, USHORT timeout, USHORT ssn)
+{
+    XMTL_PROBE *p = c->P;
+    IWL_RX_BAID_CFG_CMD b;
+    UCHAR rb[9];
+    ULONG s, free = XMTL_BA_SESSIONS, win = (params >> 6) & 0x3FF, baid = 0xFF;
+    USHORT status = 37;                                /* declined unless all goes well */
+
+    if (!win || win > XMTL_BA_WIN) win = XMTL_BA_WIN;
+    for (s = 0; s < XMTL_BA_SESSIONS; s++) {
+        if (c->Ba[s].Active && c->Ba[s].Tid == tid) {  /* re-negotiation: drop the old one */
+            XmtlBaidRemove(c, tid);
+            NdisAcquireSpinLock(&c->Lock);
+            c->Ba[s].Active = FALSE;
+            NdisReleaseSpinLock(&c->Lock);
+        }
+        if (!c->Ba[s].Active && free == XMTL_BA_SESSIONS) free = s;
+    }
+    if (free < XMTL_BA_SESSIONS && !c->FwDead) {
+        NdisZeroMemory(&b, sizeof(b));
+        b.action = IWL_RX_BAID_ACTION_ADD;
+        b.sta_id_mask = 1;
+        b.tid = tid;
+        b.ssn = ssn;
+        b.win_size = (USHORT)win;
+        if (XmtlCmdSyncL(c, DATA_PATH_GROUP, RX_BAID_ALLOCATION_CONFIG_CMD, &b, sizeof(b), 500) &&
+            c->PktLen >= sizeof(IWL_RX_PACKET_HDR) + 4) {
+            baid = *(ULONG *)(c->Pkt + sizeof(IWL_RX_PACKET_HDR));
+            if (baid < 32) {
+                NdisAcquireSpinLock(&c->Lock);
+                NdisZeroMemory(&c->Ba[free], sizeof(c->Ba[free]));
+                c->Ba[free].Tid  = tid;
+                c->Ba[free].Baid = (UCHAR)baid;
+                c->Ba[free].Head = ssn;
+                c->Ba[free].Size = (USHORT)win;
+                c->Ba[free].Active = TRUE;
+                NdisReleaseSpinLock(&c->Lock);
+                status = 0;
+                p->P8BaAccepted++;
+                {
+                    ULONG n = 0, q;
+                    for (q = 0; q < XMTL_BA_SESSIONS; q++) if (c->Ba[q].Active) n++;
+                    p->P8BaActive = n;
+                }
+            } else {
+                p->P8BaErr = 0x100 | (baid & 0xFF);
+            }
+        } else {
+            p->P8BaErr = 0x200 | tid;
+        }
+    }
+    rb[0] = 3; rb[1] = 1; rb[2] = token;              /* block ack, ADDBA response */
+    rb[3] = (UCHAR)status; rb[4] = 0;
+    params = (USHORT)((params & 0x0002) | (tid << 2) | (win << 6));   /* no A-MSDU in A-MPDU */
+    rb[5] = (UCHAR)params; rb[6] = (UCHAR)(params >> 8);
+    rb[7] = (UCHAR)timeout; rb[8] = (UCHAR)(timeout >> 8);
+    XmtlSendMgmtL(c, 13, rb, sizeof(rb));
+    if (status) p->P8AddbaDeclined++;
+}
+
+static VOID XmtlBaTeardownAll(XMTL_CTX *c)
+{
+    ULONG s;
+    for (s = 0; s < XMTL_BA_SESSIONS; s++) {
+        if (!c->Ba[s].Active) continue;
+        if (!c->FwDead) XmtlBaidRemove(c, c->Ba[s].Tid);
+        NdisAcquireSpinLock(&c->Lock);
+        c->Ba[s].Active = FALSE;
+        NdisReleaseSpinLock(&c->Lock);
+    }
+}
+
 static VOID XmtlDisconnect(XMTL_CTX *c, BOOLEAN sendDeauth)
 {
     UCHAR deauth[2] = { 3, 0 };
@@ -2571,10 +3259,33 @@ static VOID XmtlDisconnect(XMTL_CTX *c, BOOLEAN sendDeauth)
     c->IndicateConnect    = FALSE;
     c->IndicateDisconnect = TRUE;
     c->P->P7Disconnects++;
+    XmtlLogDisc(c, c->P->P7DiscReason);
     NdisReleaseSpinLock(&c->Lock);
 
     if (sendDeauth && !c->FwDead)
         XmtlSendMgmtL(c, 12, deauth, sizeof(deauth));
+    XmtlBaTeardownAll(c);
+    if (c->DataQReady) {
+        IWL_SCD_QUEUE_CFG_CMD q;
+        ULONG w;
+        NdisAcquireSpinLock(&c->Lock);
+        c->DataQReady = FALSE;                         /* no new data frames */
+        NdisReleaseSpinLock(&c->Lock);
+        for (w = 0; w < 20 && c->DataOut && !c->FwDead; w++) {   /* let in-flight frames finish */
+            NdisAcquireSpinLock(&c->Lock);
+            XmtlRxProcess(c, 0xFF, 0xFF, 0);
+            NdisReleaseSpinLock(&c->Lock);
+            NdisMSleep(10000);
+        }
+        if (!c->FwDead) {
+            NdisZeroMemory(&q, sizeof(q));
+            q.operation = IWL_SCD_QUEUE_REMOVE;
+            q.sta_mask = 1;
+            *(ULONG *)((PUCHAR)&q + 8) = 0;            /* tid 0 */
+            XmtlCmdSyncL(c, DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD, &q, sizeof(q), 500);
+        }
+        c->DataOut = 0;
+    }
     for (id = 0; id < 4 && !c->FwDead; id++) {
         if (!(c->KeyIds & (1 << id))) continue;
         NdisZeroMemory(&k, sizeof(k));
@@ -2591,6 +3302,8 @@ static VOID XmtlDisconnect(XMTL_CTX *c, BOOLEAN sendDeauth)
 static VOID NTAPI XmtlConnectWorkItem(PNDIS_WORK_ITEM Wi, PVOID Context)
 {
     static struct { ULONG Index; ULONGLONG Rsc; UCHAR Key[16]; } keys[4];
+    static struct { UCHAR Token, Tid; USHORT Params, Timeout, Ssn; BOOLEAN Del; } bareq[4];
+    ULONG nba;
     XMTL_CTX *c = (XMTL_CTX *)Context;
     ULONG start, nkeys, i;
     BOOLEAN disc, deauth, conn;
@@ -2611,6 +3324,9 @@ static VOID NTAPI XmtlConnectWorkItem(PNDIS_WORK_ITEM Wi, PVOID Context)
     nkeys = c->KeyQCount;
     NdisMoveMemory(keys, c->KeyQ, sizeof(keys));
     c->KeyQCount = 0;
+    nba = c->BaReqCount;
+    NdisMoveMemory(bareq, c->BaReq, sizeof(bareq));
+    c->BaReqCount = 0;
     NdisReleaseSpinLock(&c->Lock);
 
     if (conn && c->Assoc && !disc && XmtlSsidEq(&c->DesiredSsid, &c->ConnSsid))
@@ -2623,9 +3339,25 @@ static VOID NTAPI XmtlConnectWorkItem(PNDIS_WORK_ITEM Wi, PVOID Context)
     for (i = 0; i < nkeys && c->Assoc && !c->FwDead; i++)
         XmtlInstallKey(c, keys[i].Index, keys[i].Rsc, keys[i].Key);
 
+    for (i = 0; i < nba && c->Assoc && !c->FwDead; i++) {
+        if (bareq[i].Del) {
+            ULONG s;
+            for (s = 0; s < XMTL_BA_SESSIONS; s++)
+                if (c->Ba[s].Active && c->Ba[s].Tid == bareq[i].Tid) {
+                    XmtlBaidRemove(c, bareq[i].Tid);
+                    NdisAcquireSpinLock(&c->Lock);
+                    if (c->Ba[s].Stored) XmtlBaFlush(c, s);
+                    c->Ba[s].Active = FALSE;
+                    NdisReleaseSpinLock(&c->Lock);
+                }
+        } else {
+            XmtlBaSetup(c, bareq[i].Token, bareq[i].Tid, bareq[i].Params, bareq[i].Timeout, bareq[i].Ssn);
+        }
+    }
+
     if (conn && !c->FwDead) {
         c->AuthRx = c->AssocRx = FALSE;
-        /* let a running scan finish first (max 8 s) */
+        /* let a running scan finish first (max 8 s), as in 0.8.1 */
         start = XmtlNowMs();
         for (;;) {
             BOOLEAN scanning;
@@ -2829,15 +3561,15 @@ static NDIS_STATUS NTAPI XmtlQueryInformation(NDIS_HANDLE Ctx, NDIS_OID Oid,
     case OID_GEN_TRANSMIT_BUFFER_SPACE:
     case OID_GEN_RECEIVE_BUFFER_SPACE:
         ul = (XMTL_MTU + 14) * XMTL_RX_BUFS; break;
-    case OID_GEN_LINK_SPEED:
-        ul = 540000; break;                         /* 54 Mbps, in 100 bps units */
+    case OID_GEN_LINK_SPEED:                        /* 100 bps units */
+        ul = (c->Assoc && c->P->P8LinkSpeed) ? c->P->P8LinkSpeed : 540000; break;
     case OID_GEN_VENDOR_ID:
         NdisMoveMemory(tmp, c->P->Mac, 3); tmp[3] = 0;
         src = tmp; srcLen = 4; break;
     case OID_GEN_VENDOR_DESCRIPTION:
         src = (PVOID)g_VendorDesc; srcLen = sizeof(g_VendorDesc); break;
     case OID_GEN_VENDOR_DRIVER_VERSION:
-        ul = 0x00000600; break;                     /* 0.6 */
+        ul = 0x00000805; break;                     /* 0.8.5 */
     case OID_GEN_DRIVER_VERSION:
         us = 0x0501; src = &us; srcLen = sizeof(us); break;
     case OID_GEN_CURRENT_PACKET_FILTER:
@@ -2849,8 +3581,15 @@ static NDIS_STATUS NTAPI XmtlQueryInformation(NDIS_HANDLE Ctx, NDIS_OID Oid,
         ul = c->MediaUp ? NdisMediaStateConnected : NdisMediaStateDisconnected; break;
     case OID_GEN_MAXIMUM_SEND_PACKETS:
         ul = 1; break;
-    case OID_GEN_XMIT_OK: case OID_GEN_RCV_OK: case OID_GEN_XMIT_ERROR:
-    case OID_GEN_RCV_ERROR: case OID_GEN_RCV_NO_BUFFER:
+    case OID_GEN_XMIT_OK:
+        ul = c->P->P7DataTx; break;
+    case OID_GEN_RCV_OK:
+        ul = c->P->P7DataRx; break;
+    case OID_GEN_XMIT_ERROR:
+        ul = c->P->P7TxDrop; break;
+    case OID_GEN_RCV_ERROR:
+        ul = c->P->P7RxDecryptFail; break;
+    case OID_GEN_RCV_NO_BUFFER:
     case OID_802_3_RCV_ERROR_ALIGNMENT: case OID_802_3_XMIT_ONE_COLLISION:
     case OID_802_3_XMIT_MORE_COLLISIONS:
         ul = 0; break;
@@ -3144,6 +3883,10 @@ static NDIS_STATUS NTAPI XmtlInitialize(
             }
         } else if (d->Type == CmResourceTypeInterrupt) {
             p->IrqResources++;
+            c->IntVector = d->u.Interrupt.Vector;
+            c->IntLevel  = d->u.Interrupt.Level;
+            c->IntMode   = (d->Flags & CM_RESOURCE_INTERRUPT_LATCHED) ? 1 : 0;
+            c->IntShared = (d->ShareDisposition == CmResourceShareShared) ? 1 : 0;
         }
     }
     if (!haveBar) {
@@ -3212,6 +3955,11 @@ static NDIS_STATUS NTAPI XmtlInitialize(
     c->MgmtTfd = XmtlDmaAlloc(c, sizeof(IWL_TFH_TFD) * XMTL_MGMTQ_SIZE, &c->MgmtTfdPa);
     c->MgmtBc  = XmtlDmaAlloc(c, XMTL_BC_ENTRIES * sizeof(USHORT), &c->MgmtBcPa);
     c->TxBlk   = XmtlDmaAlloc(c, XMTL_TX_SLOTS * XMTL_TX_SLOT_SIZE, &c->TxBlkPa);
+    c->DataTfd = XmtlDmaAlloc(c, sizeof(IWL_TFH_TFD) * XMTL_DATAQ_SIZE, &c->DataTfdPa);
+    c->DataBc  = XmtlDmaAlloc(c, XMTL_BC_ENTRIES * sizeof(USHORT), &c->DataBcPa);
+    c->DataBlk = XmtlDmaAlloc(c, XMTL_DATA_SLOTS * XMTL_TX_SLOT_SIZE, &c->DataBlkPa);
+    if (!c->DataTfd || !c->DataBc || !c->DataBlk)
+        c->DataTfd = NULL;                         /* data stays on the mgmt queue */
     if (c->TxBlk) {
         for (i = 0; i < XMTL_TX_SLOTS; i++) {
             c->TxBuf[i] = c->TxBlk + i * XMTL_TX_SLOT_SIZE;
@@ -3243,6 +3991,32 @@ static NDIS_STATUS NTAPI XmtlInitialize(
         p->P7Status = c->RxPoolsOk ? 79 : 78;
     } else {
         p->P7Status = 98;                          /* ready, not tried yet */
+    }
+
+    c->QosTxAllowed = XmtlReadUlong(L"QosTx", 0) != 0;
+
+    /* ---- phase 8b: interrupts (registry UseInterrupts = 0 keeps polling) ---- */
+    p->P8IntVector = c->IntVector;
+    p->P8IntLevel  = c->IntLevel;
+    if (!p->IrqResources) {
+        p->P8IntState = 4;                         /* no IRQ assigned */
+    } else if (XmtlReadUlong(L"UseInterrupts", 1) == 0) {
+        p->P8IntState = 3;
+    } else {
+        NDIS_STATUS is = NdisMRegisterInterrupt(&c->Intr, MiniportAdapterHandle,
+                                                c->IntVector, c->IntLevel, TRUE,
+                                                TRUE,
+                                                c->IntMode ? NdisInterruptLatched : NdisInterruptLevelSensitive);
+        if (is == NDIS_STATUS_SUCCESS) {
+            c->IntRegistered = TRUE;
+            WR(CSR_INT, 0xFFFFFFFF);
+            WR(CSR_FH_INT_STATUS, 0xFFFFFFFF);
+            c->IntEnabled = TRUE;
+            WR(CSR_INT_MASK, XMTL_INT_MASK);
+            p->P8IntState = 1;
+        } else {
+            p->P8IntState = 0x200 | (is & 0xFF);   /* polling fallback */
+        }
     }
 
     /* ---- running: start the poll timer and the first scan ---- */
@@ -3295,6 +4069,12 @@ static VOID NTAPI XmtlHalt(NDIS_HANDLE Ctx)
         NdisMSleep(10000);
     }
 
+    if (c->IntRegistered) {                   /* after the worker is idle, before the device stops */
+        c->IntEnabled = FALSE;
+        if (c->Regs) WR(CSR_INT_MASK, 0);
+        NdisMDeregisterInterrupt(&c->Intr);
+        c->IntRegistered = FALSE;
+    }
     if (c->Regs) {
         XmtlStopDevice(c);                    /* DMA off + reset before freeing */
         XmtlDmaFreeAll(c);
@@ -3346,10 +4126,16 @@ static NDIS_STATUS XmtlSendOne(XMTL_CTX *c, PNDIS_PACKET pkt)
         return NDIS_STATUS_FAILURE;
 
     NdisAcquireSpinLock(&c->Lock);
-    if (!c->Assoc || c->FwDead || !c->MgmtTfd || c->TxOut >= XMTL_TX_SLOTS - 1) {
+    if (!c->Assoc || c->FwDead || !c->MgmtTfd) {
         c->P->P7TxDrop++;
         NdisReleaseSpinLock(&c->Lock);
         return NDIS_STATUS_FAILURE;
+    }
+    if (c->DataQReady && c->PtkSet && c->DataOut >= XMTL_DATA_SLOTS - 1) {
+        c->TxBlocked = TRUE;                           /* NDIS re-sends when we say so */
+        c->P->P8TxBlocked++;
+        NdisReleaseSpinLock(&c->Lock);
+        return NDIS_STATUS_RESOURCES;
     }
     while (nb && got < total) {
         PVOID va = NULL; UINT l = 0;
@@ -3365,6 +4151,9 @@ static NDIS_STATUS XmtlSendOne(XMTL_CTX *c, PNDIS_PACKET pkt)
         c->P->P7TxDrop++; NdisReleaseSpinLock(&c->Lock); return NDIS_STATUS_FAILURE;
     }
     eapol = (type == 0x888E);
+    if (!(c->DataQReady && c->PtkSet && !eapol) && c->TxOut >= XMTL_TX_SLOTS - 1) {
+        c->P->P7TxDrop++; NdisReleaseSpinLock(&c->Lock); return NDIS_STATUS_FAILURE;
+    }
 
     fc = 0x0108 | (c->PtkSet ? 0x4000 : 0);          /* data, ToDS, protected once keyed */
     NdisZeroMemory(h, sizeof(h));
@@ -3381,9 +4170,21 @@ static NDIS_STATUS XmtlSendOne(XMTL_CTX *c, PNDIS_PACKET pkt)
     blen = 8 + total - 14;
     NdisMoveMemory(g_TxBody + 8, g_TxFlat + 14, total - 14);
 
-    flags = c->PtkSet ? 0 : IWL_TX_FLAGS_ENCRYPT_DIS;
-    if (!c->PtkSet || eapol) flags |= IWL_TX_FLAGS_HIGH_PRI;
-    XmtlTxMgmtLocked(c, h, g_TxBody, blen, flags);
+    if (c->DataQReady && c->PtkSet && !eapol) {
+        UCHAR qh[26];                                  /* QoS data, ToDS, protected, TID 0 */
+        USHORT qfc = 0x4188;
+        NdisMoveMemory(qh, h, 24);
+        qh[0] = (UCHAR)qfc; qh[1] = (UCHAR)(qfc >> 8);
+        c->DataSeq = (USHORT)((c->DataSeq + 1) & 0x0FFF);
+        *(USHORT *)(qh + 22) = (USHORT)(c->DataSeq << 4);
+        qh[24] = 0; qh[25] = 0;
+        XmtlTxDataLocked(c, qh, 26, g_TxBody, blen, 0);
+        c->P->P8DataTxQ++;
+    } else {
+        flags = c->PtkSet ? 0 : IWL_TX_FLAGS_ENCRYPT_DIS;
+        if (!c->PtkSet || eapol) flags |= IWL_TX_FLAGS_HIGH_PRI;
+        XmtlTxMgmtLocked(c, h, g_TxBody, blen, flags);
+    }
 
     c->P->P7DataTx++;
     if (eapol) {
@@ -3452,6 +4253,8 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     mc.SetInformationHandler     = XmtlSetInformation;
     mc.ResetHandler              = XmtlReset;
     mc.SendPacketsHandler        = XmtlSendPackets;
+    mc.ISRHandler                = XmtlIsr;
+    mc.HandleInterruptHandler    = XmtlHandleInterrupt;
     mc.CheckForHangHandler       = XmtlCheckForHang;
     mc.AdapterShutdownHandler    = XmtlShutdown;
     mc.CancelSendPacketsHandler  = XmtlCancelSendPackets;

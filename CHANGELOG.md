@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.5 – Phase 8: speed update 🚀
+- **Wi-Fi 4 (802.11n):** HT capabilities + WMM in the association, 2x2 MIMO, short GI, LDPC/STBC when the router supports them (144.4 Mbps link)
+- **Rate control:** firmware TLC configured after association; EDCA parameters from the router's WMM element; HT/ERP protection flags
+- **RX aggregation:** accepts ADDBA (firmware BAID session), Linux-style reorder buffer, firmware frame-release handling, 100 ms hole timeout
+- **Interrupts:** legacy INTx with ISR/DPC (XP has no MSI); 20 ms poll kept as a backup; `UseInterrupts = 0` in the registry turns them off
+- 128 receive buffers, 64-entry send queue
+- Packet counters (OID_GEN_XMIT_OK / RCV_OK) and link speed reported to Windows
+- Power save off + 25 s keep-alive
+- Fix: EDCA traffic classes were mapped one TX FIFO off from what the firmware expects
+- Diagnostics: disconnect log, TX rate/retries, interrupt and aggregation counters
+- New: `speed_tweak.cmd` (XP TCP window scaling, with undo) and `speedtest.cmd` / `xmtlnet.exe` (1 vs 4 connection download test)
+- Dev history: 0.8.2–0.8.4 had regressions (TX write pointer wrapped at the ring size instead of 65536, scan abort on every connect request, wrong power command size), all fixed in 0.8.5; the experimental QoS data queue is off by default (`QosTx = 1` to try it)
+
 ## 0.7.3 – Phase 7: first working connection 🎉
 - **Connects to WPA2-Personal networks** and stays connected (tested: 2.4 GHz, 54 Mbps)
 - Fix: XP re-asking for the network it's already connecting to no longer tears down a working link (reconnect loop)

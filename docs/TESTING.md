@@ -98,6 +98,24 @@ Networks are the `ScanNet00`, `ScanNet01`… values: `SSID | BSSID | channel | s
 | `P7SsidRepeats` | Times XP asked again for the network we're already on (ignored) |
 | `P7NoMatch` | XP asked for a network that isn't visible (XP does this on purpose when idle) |
 
+## Phase 8: speed
+
+| Value | Meaning |
+|---|---|
+| `P8Ht` | bits: 1 HT, 2 WMM, 4 two streams, 8 short GI, 0x10 LDPC, 0x20 CTS protection |
+| `P8PostAssoc` | 1 link QoS set, 2 rate control set, 4 HT rates live (7 = all good) |
+| `P8LinkSpeed` | speed shown to Windows (100 bps units: 1444000 = 144.4 Mbps) |
+| `P8IntState` | 1 interrupts on, 3 off by registry, 4 no IRQ, `0x2xx` registering failed (polling) |
+| `P8Isr` / `P8IntDpc` | interrupts handled |
+| `P8AddbaReqs` / `P8BaAccepted` / `P8BaActive` | router aggregation requests / accepted / sessions live |
+| `P8BaStored` / `P8BaFlushes` / `P8BaDropped` | frames reordered / gaps given up on / duplicates dropped |
+| `P8TxRate` / `P8TxMgmtRate` / `P8TxRetries` / `P8TxFailed` | TX rate used, air retries, unacknowledged frames |
+| `P8Power` | 1 device power set, 2 MAC power set (3 = power save off) |
+| `P8DiscLog` | last 4 drops: code (low byte = reason) + seconds connected |
+| `P8WantSsid` / `P8VisibleAtConnect` | network XP asked for / networks visible at the last connect |
+
+`speedtest.cmd` (release zip) writes `speed_results.txt`: router + internet pings, a 1-connection and a 4-connection download.
+
 ## Test log
 
 Tested by [MrChairmannn](https://github.com/MrChairmannn).
@@ -114,3 +132,8 @@ Tested by [MrChairmannn](https://github.com/MrChairmannn).
 | 2026-12-07 | 0.7.1 | same | ✅ Authenticated + associated (AID 1), router sent WPA2 message 1. Teardown crash at link deactivate |
 | 2026-12-07 | 0.7.2 | same | ⚠️ WPA2 handshake completes, data flows, but reconnect loop |
 | 2026-12-07 | 0.7.3 | same | ✅ **Connected** to a WPA2 router (2.4 GHz, 54 Mbps), stays connected, keys installed, data both ways |
+| 2026-12-08 | 0.8.0 | same | ✅ Wi-Fi 4 mode: 144.4 Mbps link, 2 streams, rate control live, no disconnects |
+| 2026-12-08 | 0.8.1 | same | ✅ Interrupts + 2 RX aggregation sessions, reorder buffer working; ~10 Mbps single download |
+| 2026-12-08 | 0.8.2 | same | ❌ Download died after 0.4 MB (TX write pointer wrapped at ring size) |
+| 2026-12-08 | 0.8.3 / 0.8.4 | same | ❌ Never joined (scan aborted on every connect request) |
+| 2026-12-09 | 0.8.5 | same | ✅ Stable; **9.8 Mbps** with 1 connection (XP TCP window limit), **31.9 Mbps** with 4 connections, 0 RX drops |

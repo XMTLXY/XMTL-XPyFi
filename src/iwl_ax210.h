@@ -86,6 +86,9 @@
 #define CSR_INT_BIT_FH_RX     0x80000000
 #define CSR_INT_BIT_HW_ERR    0x20000000
 #define CSR_INT_BIT_SW_ERR    0x02000000
+#define CSR_INT_BIT_SW_RX        (1u << 3)
+#define CSR_INT_BIT_FH_TX        (1u << 27)
+#define CSR_INT_BIT_RX_PERIODIC  (1u << 28)
 #define CSR_INT_BIT_ALIVE     0x00000001
 
 /* ---------- peripheral (UMAC) registers ---------- */
@@ -692,6 +695,62 @@ typedef struct _IWL_SEC_KEY_CMD {
 #define IWL_RX_MPDU_STATUS_MIC_OK   0x40
 #define IWL_RX_MPDU_STATUS_SEC_MASK 0x700
 #define IWL_RX_MPDU_STATUS_SEC_CCM  0x200
+#pragma pack(push, 1)
+/* TLC_MNG_CONFIG_CMD_API_S_VER_4 */
+typedef struct _IWL_TLC_CONFIG_CMD {
+    UCHAR  sta_id;
+    UCHAR  reserved1[3];
+    UCHAR  max_ch_width;
+    UCHAR  mode;
+    UCHAR  chains;
+    UCHAR  sgi_ch_width_supp;
+    USHORT flags;
+    USHORT non_ht_rates;
+    USHORT ht_rates[2][3];
+    USHORT max_mpdu_len;
+    USHORT max_tx_op;
+} IWL_TLC_CONFIG_CMD;
+#pragma pack(pop)
+#pragma pack(push, 1)
+/* RX_BAID_ALLOCATION_CONFIG_CMD_API_S_VER_2 (add layout; remove uses sta_mask + tid as le32) */
+typedef struct _IWL_RX_BAID_CFG_CMD {
+    ULONG  action;
+    ULONG  sta_id_mask;
+    UCHAR  tid;
+    UCHAR  reserved[3];
+    USHORT ssn;
+    USHORT win_size;
+} IWL_RX_BAID_CFG_CMD;
+#pragma pack(pop)
+typedef char xmtl_chk_baid[(sizeof(IWL_RX_BAID_CFG_CMD) == 16) ? 1 : -1];
+#define RX_BAID_ALLOCATION_CONFIG_CMD 0x16  /* DATA_PATH_GROUP */
+#define IWL_RX_BAID_ACTION_ADD      0
+#define IWL_RX_BAID_ACTION_REMOVE   2
+#define BAR_FRAME_RELEASE           0xC2
+#define FRAME_RELEASE               0xC3
+#define IWL_RX_MPDU_STATUS_DUPLICATE 0x00400000
+#define IWL_RX_REORDER_NSSN_MASK    0x00000FFF
+#define IWL_RX_REORDER_SN_SHIFT     12
+#define IWL_RX_REORDER_BAID_SHIFT   24
+#define IWL_RX_REORDER_BAID_INVALID 0x7F
+#define IWL_RX_REORDER_OLD_SN       0x80000000
+typedef char xmtl_chk_tlc[(sizeof(IWL_TLC_CONFIG_CMD) == 28) ? 1 : -1];
+#define POWER_TABLE_CMD             0x77
+#define MAC_PM_POWER_TABLE          0xA9
+#define SCAN_ABORT_UMAC             0x0E
+#define TLC_MNG_CONFIG_CMD          0x0F   /* DATA_PATH_GROUP */
+#define TLC_MNG_UPDATE_NOTIF        0xF7   /* DATA_PATH_GROUP */
+#define MISSED_BEACONS_NOTIFICATION 0xA2
+#define IWL_TLC_MNG_MODE_NON_HT     0
+#define IWL_TLC_MNG_MODE_HT         1
+#define IWL_TLC_MNG_CFG_FLAGS_STBC  0x01
+#define IWL_TLC_MNG_CFG_FLAGS_LDPC  0x02
+#define LINK_CONTEXT_MODIFY_PROTECT_FLAGS 0x04
+#define LINK_CONTEXT_MODIFY_QOS_PARAMS    0x08
+#define LINK_PROT_FLG_TGG_PROTECT   0x01
+#define LINK_PROT_FLG_HT_PROT       0x02
+#define MAC_QOS_FLG_UPDATE_EDCA     0x01
+#define MAC_QOS_FLG_TGN             0x02
 typedef char xmtl_chk_seckey[(sizeof(IWL_SEC_KEY_CMD) == 80) ? 1 : -1];
 typedef char xmtl_chk_link[(sizeof(IWL_LINK_CONFIG_CMD) == 208) ? 1 : -1];
 typedef char xmtl_chk_scfg[(sizeof(IWL_SCAN_CONFIG) == 12) ? 1 : -1];

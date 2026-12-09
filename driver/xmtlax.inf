@@ -1,4 +1,4 @@
-; XMTL-XPyFi 6 - Wi-Fi 6 for Windows XP - phase 7b test build (AX210)
+; XMTL-XPyFi 6 - Wi-Fi 6 for Windows XP - phase 8d test build (AX210)
 ; Windows XP x86 only. Unsigned test build.
 
 [Version]
@@ -6,7 +6,7 @@ Signature   = "$Windows NT$"
 Class       = Net
 ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %XMTLXY%
-DriverVer   = 12/07/2026,0.7.3.0
+DriverVer   = 12/07/2026,0.8.5.0
 
 [Manufacturer]
 %XMTLXY% = XMTLXY, NTx86

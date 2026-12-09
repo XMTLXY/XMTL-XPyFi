@@ -3,7 +3,7 @@
 **Wi-Fi 6 hardware on Windows XP.** A from-scratch NDIS 5.1 driver that runs an Intel Wi-Fi 6E AX210 card on Windows XP x86.
 
 > [!WARNING]
-> **Alpha.** It connects to WPA2-Personal networks on real hardware, but it's early.
+> **Alpha.** It connects to WPA2-Personal networks at Wi-Fi 4 speeds on real hardware, but it's early.
 > It's a kernel driver that uses DMA, so **make a System Restore point before installing**.
 
 ## Status
@@ -17,14 +17,14 @@
 | 5 | Wi-Fi scan (2.4 + 5 GHz) | ✅ Working |
 | 6 | Runs as a normal adapter, networks show in XP's wireless list | ✅ Working |
 | 7 | Join a network + WPA2-Personal through XP's Wireless Zero Config | ✅ Working |
-| 8 | Speed (Wi-Fi 4/5/6 rates), interrupts, packet counters, sleep/resume | ⏳ Next (part of 6E) |
+| 8 | Speed: Wi-Fi 4 (802.11n) rates, rate control, RX aggregation, interrupts, packet counters | ✅ Working (Wi-Fi 5/6 rates and sleep/resume still to do) |
 | 9 | 6 GHz + WPA3 (becomes **XMTL-XPyFi 6E**) | ⏳ Planned |
 
 ## Roadmap
 
 | | Milestone | Status |
 |---|---|---|
-| 1 | **Wi-Fi 6:** Intel AX210 working on Windows XP x86 | ✅ Done (v0.7.3, alpha, 54 Mbps for now) |
+| 1 | **Wi-Fi 6:** Intel AX210 working on Windows XP x86 | ✅ Done (v0.8.5: Wi-Fi 4 rates, ~32 Mbps measured) |
 | 2 | **Wi-Fi 6E:** 6 GHz + WPA3, full Wi-Fi 6 speeds → **XMTL-XPyFi 6E** | ⏳ Next |
 | 3 | **More Intel Wi-Fi 6E cards** (beyond the AX210) | ⏳ Planned |
 | 4 | **Windows XP x64** build | ⏳ Planned |
@@ -35,18 +35,26 @@ Tested on real hardware: an Intel AX210 mini PCIe card in an ASUS Eee PC running
 ### What works
 - Shows up as a wireless adapter. **View Available Wireless Networks** lists nearby 2.4 and 5 GHz networks
 - Connects to **WPA2-Personal (AES)** networks with XP's built-in wireless manager (no extra software). Open networks should work too but haven't been tested yet
+- **Wi-Fi 4 (802.11n) mode:** 2x2 MIMO, short GI, up to **144 Mbps link speed**, with the card's own rate control
+- **RX aggregation (A-MPDU + block ack)** with a reorder buffer, and **interrupts** (no more polling)
 - Encryption is done in hardware by the card
 - Stays connected; reconnects when you pick another network
+- Sent/Received packet counters in the connection status window
+
+### Speed
+Measured on an Eee PC (Atom) to a server ~47 ms away: **~32 Mbps** with 4 downloads at once, ~10 Mbps with one.
+The single-download limit is **Windows XP's TCP**, not the driver: stock XP only allows 64 KB in flight per connection.
+Run **`speed_tweak.cmd`** (in the release zip) to turn on TCP window scaling (512 KB window), then restart. It has an **Undo** option and changes TCP for the whole PC.
 
 ### Known limitations (alpha)
-- Connects in legacy 802.11a/g mode only: **54 Mbps max** for now
+- Wi-Fi 4 (802.11n) rates, 20 MHz only. No Wi-Fi 5/6 (VHT/HE) rates or 40/80 MHz channels yet
+- Joins the strongest access point for your network; 5 GHz connections are untested
+- No TX aggregation yet (uploads are slower than downloads); the send queue can drop packets under heavy load
 - No WPA3, no WPA2-Enterprise, no TKIP/WEP
 - No 6 GHz yet
-- The card is polled every 20 ms instead of using interrupts (a bit more CPU use)
-- The adapter's Sent/Received packet counters stay at 0
 - No sleep/hibernate support yet: disable the adapter before sleeping
 - No background scans while connected, so the network list doesn't refresh until you disconnect
-- **Connection can be spotty:** it sometimes disconnects out of the blue. Reconnect from the wireless icon
+- Random disconnects were seen on 0.7.3; none in 0.8.5 testing so far. If it happens, run `collect_probe.cmd` straight away and open an issue
 
 ## Supported hardware
 
@@ -86,7 +94,7 @@ The driver is cross-compiled on Linux. No Windows DDK needed.
 ```sh
 sudo apt install gcc-mingw-w64-i686 python3-pefile
 ./build.sh            # -> out/xmtlax.sys
-./make_release.sh     # -> out/XMTL-XPyFi-<version>.zip (driver + INF + scripts + firmware)
+./make_release.sh     # -> out/XMTL-XPyFi-<version>.zip (driver + INF + scripts + firmware + speed test)
 ```
 
 `include/ndis.h` is the mingw-w64 DDK header with three small fixes (see [THIRD_PARTY.md](THIRD_PARTY.md)).
@@ -98,8 +106,9 @@ XP's network stack is NDIS 5.1, while Intel's own Wi-Fi 6 drivers need Windows 1
 - **Boot:** places the firmware in DMA memory, builds the gen3 context info and RX/TX rings, kicks the card's self-loader and waits for **ALIVE**
 - **Init:** hands over the PNVM calibration data for the card's SKU, waits for **INIT_COMPLETE**, reads the NVM
 - **Scan:** sets the regulatory domain (LAR), registers a station MAC + link (MLD API), runs UMAC scans and parses beacons into XP's network list
-- **Connect:** sets up a PHY context, link, station and TX queue, sends authentication and association frames, then hands the WPA2 4-way handshake to XP's Wireless Zero Config and installs the keys it returns in the card
-- **Data:** converts between Ethernet and 802.11 frames; the card encrypts and decrypts (CCMP)
+- **Connect:** sets up a PHY context, link, station and TX queue, sends authentication and association frames (with HT capabilities + WMM), then hands the WPA2 4-way handshake to XP's Wireless Zero Config and installs the keys it returns in the card
+- **Speed:** configures EDCA/HT protection on the link and the firmware's rate control (TLC); accepts block-ack sessions (BAID) and reorders aggregated frames like Linux
+- **Data:** converts between Ethernet and 802.11 frames; the card encrypts and decrypts (CCMP); legacy INTx interrupts with a 20 ms poll as backup
 
 Register layouts and command structures are checked at compile time against the Linux definitions.
 
